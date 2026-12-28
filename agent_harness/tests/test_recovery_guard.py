@@ -35,7 +35,7 @@ class Guards(unittest.TestCase):
 
     def test_small_model_no_invented_actions(self):
         req=reason.public([],frame(0),True)
-        a=compact.expand('proposal',req,'{"first":"grasp_1","second":"release_1"}')
+        a=compact.expand('proposal',req,'{"first":"move_x+","second":"release_1"}')
         req['proposed']=json.loads(a)['options']
         b=compact.expand('selection',req,'{"first":"release_1"}')
         self.assertEqual(reason.choose(b,req['proposed']),1)
@@ -43,6 +43,41 @@ class Guards(unittest.TestCase):
             with self.assertRaises(ValueError):compact.expand('selection',req,invalid)
         with self.assertRaises(ValueError):
             compact.expand('proposal',req,'{"first":"open","second":"open"}')
+
+    def test_negative_estimate_never_forces_final_choice(self):
+        req=reason.public([],frame(0),True)
+        choices=compact.available(req)
+        self.assertNotIn("grasp_1",choices)
+        self.assertIn("grasp_1",compact.available(reason.public([],frame(0),False)))
+        req["proposed"]=[choices["move_x+"],choices["release_1"]]
+        req["comparison"]=reason.review([],frame(0),req["proposed"])
+        req["comparison"]["branches"][0]["score"]=-4
+        _,ctx,schema=compact.compact("selection",req)
+        self.assertEqual(ctx["eligible"],["move_x+","release_1"])
+        self.assertEqual(schema["properties"]["first"]["enum"],ctx["eligible"])
+
+    def test_local_retry_cannot_learn_a_different_grasp(self):
+        prior=frame(0)
+        prior["data"].update(opening_mm=77,carried=False)
+        ar=compact.catalog(prior["data"])["grasp_1"]
+        stray=dict(skill="grasp",args=dict(ar["args"],u=790))
+        missed=frame(1)
+        missed["data"].update(opening_mm=77,carried=False,xyz_mm=[-120,80,240])
+        prefix=[dict(frame=prior,action=stray,options=[stray]),
+                dict(frame=missed,action=ar,options=[ar])]
+        self.assertFalse(recovery.export_bank(prefix,frame(2)))
+        prefix[0].update(action=ar,options=[ar])
+        self.assertTrue(recovery.export_bank(prefix,frame(2)))
+
+    def test_cooldown_and_distinct_proposals(self):
+        req=reason.public([],frame(0),True)
+        req["memory"]["failures"]=[dict(action=compact.available(req)["move_y-"],suspect="blocked")]
+        _,ctx,schema=compact.compact("proposal",req)
+        self.assertNotIn("move_y-",ctx["available"])
+        self.assertGreater(len(ctx["available"]),2)
+        for branch in schema["oneOf"]:
+            fields=branch["properties"]
+            self.assertNotIn(fields["first"]["enum"][0],fields["second"]["enum"])
 
     def test_dark_plane_proposals(self):
         import numpy as np

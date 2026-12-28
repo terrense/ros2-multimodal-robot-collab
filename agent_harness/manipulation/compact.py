@@ -4,7 +4,7 @@ IDs name one measurable target in THIS frame, not classes or workflow steps.
 No simulator, key, task-name branch or language-specific object heuristic.
 """
 import json
-from . import protocol
+from . import protocol, recovery
 
 
 def catalog(data):
@@ -34,11 +34,34 @@ def catalog(data):
     return unique
 
 
+def available(request):
+    """Before proposing, avoid a known blockage or reopening a loaded jaw.
+
+    Applies only to a recovery-aware caller. The model still has independent
+    motion, open, close and wait choices. No positive action is prescribed.
+    """
+    data = request["view"]["data"]
+    choices = catalog(data)
+    if "memory" not in request:
+        return choices
+    previous = request["memory"]["failures"][-2:]
+    held = recovery._held(data)
+    def allowed(action):
+        if held and action["skill"] == "grasp":
+            return False
+        if action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
+            return False
+        return not any(f["action"] == action and f["suspect"] in
+                       {"blocked", "timeout", "out_of_bounds", "empty_closure",
+                        "no_motion", "insufficient_budget"} for f in previous)
+    return {k: v for k, v in choices.items() if allowed(v)}
+
+
 def compact(stage,request):
     data=request["view"]["data"]
-    choices=catalog(data)
+    choices=available(request)
     context=dict(goal=data["instruction"],xyz=data["xyz_mm"],gap=data["opening_mm"],
-                 possibly_carrying=data["carried"],budget=data["remaining"],
+                 possibly_carrying=recovery._held(data),budget=data["remaining"],
                  previous=request["history"],execution=data.get("execution"))
     context["visual_hints"]=[dict(id=r["id"],xy=[r["u"],r["v"]],shape=r["kind"],
         width=r["width_mm"],possible_surface=bool(r.get("surface"))) for r in data["regions"]]
@@ -58,11 +81,7 @@ def compact(stage,request):
         names=[next(k for k,v in choices.items() if v==t["action"]) for t in branches]
         context["alternatives"]=[dict(name=n,score=t["score"],effect=t["outcome"],
              cost=t["duration_steps"],delta=t["delta_mm"]) for n,t in zip(names,branches,strict=True)]
-        # Restrict only the local RUA selector. Proposals remain visible in
-        # the trace. No task semantics and no action outside the model's list.
-        viable=[n for n,t in zip(names,branches,strict=True) if t["score"]>=0]
-        if viable:
-            names=viable
+        # Never turn an approximate score into a forced final choice.
         context["eligible"]=names
         common+=" Compare alternatives. Scores estimate geometry, not semantics. Choose the action with strongest evidence."
     else:
@@ -89,7 +108,7 @@ def compact(stage,request):
 
 def expand(stage,request,reply):
     obj=protocol.parse(reply)
-    actions=catalog(request["view"]["data"])
+    actions=available(request)
     keys=["first","second"] if stage=="proposal" else ["first"]
     if not isinstance(obj,dict) or set(obj)!=set(keys): raise ValueError("invalid choice structure")
     if not all(isinstance(obj[k],str) and obj[k] in actions for k in keys):
@@ -100,7 +119,7 @@ def expand(stage,request,reply):
         if chosen[0] == chosen[1]:raise ValueError("indistinguishable commands")
         answer=dict(options=chosen)
     elif stage=="selection":
-        if obj["first"] not in compact(stage,request)[1]["eligible"]:
+        if chosen[0] not in request["proposed"]:
             raise ValueError("ineligible option")
         answer=dict(selected=request["proposed"].index(chosen[0]),reason=obj["first"])
     elif stage=="direct":answer=chosen[0]

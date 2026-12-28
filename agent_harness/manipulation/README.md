@@ -29,3 +29,25 @@ Run from the repository root using Python 3.12 with NumPy, SciPy, OpenCV and Pil
 ```sh
 python -m pytest agent_harness/tests/test_rig.py agent_harness/tests/test_sensor_recovery.py
 ```
+
+## Sensor reliability branch
+
+* A call to Arm.execute gets a remaining control budget. Read Arm.receipt after
+  the generator stops. Dispatch through ToolClient and measured completion are
+  different signals. Pass the detached report as data.execution in the next
+  public observation. The trusted adapter owns this field. Never copy a judge
+  result, collision state, body name or pose into it.
+* The public support-plane heights for the living and study rigs are 436.76 mm
+  and 885.13 mm. The visual proposals include contour-derived landing centres
+  and edge pinches on wide silhouettes. A rectangle may contain more than one
+  object. No proposal is an identity label or a grasp guarantee.
+* The memory bank is local to one episode. A retry must follow a failed grasp
+  and stay within 35 mm of its old projected position with a single compatible
+  visual region on both frames. This vetoes unrelated transitions. A match is
+  still only evidence of a local hold. There is no cross-episode recall.
+* compact.py is an opt-in interface for a small model. Direct and RUA clients
+  use the same finite action vocabulary. RUA can hide recently blocked commands,
+  a pinch while carrying, or an empty transport at proposal time. Two distinct
+  proposals must come from the model. Both remain selectable even if one has a
+  negative geometric score. This is a different interface from free integer
+  arguments and must be reported separately.

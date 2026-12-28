@@ -219,6 +219,8 @@ def _duration(d, action, target):
 
 
 def _fit(d, args, target, failures):
+    if _held(d):
+        return -3, "已有持物迹象，再次张开可能丢失物体", {}
     box, count = _region(d, args)
     if not box or box["width_mm"] < 1:
         return 0, "目标点缺少有效轮廓，是否能夹持未知", {}
@@ -238,8 +240,6 @@ def _fit(d, args, target, failures):
     repeats = _repeat_empty(args, failures)
     fields = dict(span_mm=span, offset_mm=miss, height_error_mm=dz,
                   empty_repeats=repeats, overlaps=count)
-    if _held(d):
-        return -3, "已有持物迹象，再次张开可能丢失物体", fields
     if repeats:
         return -min(4, 1 + repeats), "近似位置、高度和角度曾空闭，重复结果不确定", fields
     if count > 1:
@@ -304,6 +304,8 @@ class _World:
                 self.held = True  # Hypothesis only. Must pass _evidence after execution.
             return score, note, details
         if skill in ("release", "open"):
+            if skill=="release" and d["opening_mm"]>=70:
+                return -3,"夹爪接近全开，缺少运输物体的依据",details
             if skill=="release" and d["opening_mm"]<=5 and not self.held:
                 return -3,"夹爪接近空闭，运输前需要核实持物",details
             was_held = self.held
@@ -340,6 +342,22 @@ def _trials(data, failures, options):
     return fingerprint, trials
 
 
+def _local_retry(before, current, previous, retry):
+    """Require local continuity. A positive signal still certifies only a hold."""
+    failed = previous["action"]
+    if failed["skill"] != "grasp" or retry["skill"] != "grasp":
+        return False
+    old, new = failed["args"], retry["args"]
+    if dist(_target(old)[:2], _target(new)[:2]) > 35:
+        return False
+    a, na = _region(before, old)
+    b, nb = _region(current, new)
+    if not a or not b or na != 1 or nb != 1 or a["kind"] != b["kind"]:
+        return False
+    return (abs(a["width_mm"] - b["width_mm"]) <= 14
+            and dist(a["xyz_mm"][:2], b["xyz_mm"][:2]) <= 35)
+
+
 def _replay(history, frame):
     """Rebuild the bank sequentially. Future frames never enter a forecast."""
     records, evidence, failures, accepted = [], [], [], []
@@ -353,7 +371,7 @@ def _replay(history, frame):
         recent = evidence[-1] if evidence and evidence[-1]["suspect"] else None
         # Only a recovery after a measured anomaly can become a positive record.
         event = None
-        if recent and action["skill"] == "grasp":
+        if recent and _local_retry(observations[i - 1], old, recent, action):
             key = _context(old, recent)
             _, trials = _trials(old, failures, options)
             event = dict(context=key, options=options, trials=trials)
