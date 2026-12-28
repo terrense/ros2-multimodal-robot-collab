@@ -77,9 +77,9 @@ def actions(request):
     for r in data["regions"]:
         key=str(r["id"])
         for i,p in enumerate(r.get("grasp_hypotheses",[])[:3]):
-            result["pick"+key+("abc"[i])]=dict(skill="grasp",args=p)
+            result[("grasp_" if i==0 else f"angle{i}_")+key]=dict(skill="grasp",args=p)
         goal=r.get("surface") or dict(u=r["u"],v=r["v"],height=r["z_hint_mm"],clearance=95)
-        result["place"+key]=dict(skill="release",args=goal)
+        result["release_"+key]=dict(skill="release",args=goal)
     for key,action in compact.catalog(dict(data,regions=[])).items():
         result[key]=action
     allowed={}
@@ -125,6 +125,7 @@ def prepare(stage,request):
     if "memory" in request:
         context["visible_phrases"]=data.get("language",{})
         context["CLIP_region_ranking"]=evidence
+        context["object_matches"]={role:[dict(region=i,commands=[k for k in choices if k.endswith("_"+str(i))]) for i in ids[:2]] for role,ids in evidence.items()}
         context["appearance"]=data.get("identity",{}).get("status","unknown")
         m=request["memory"]
         context["failures"]=[e["suspect"] for e in m["failures"]]
@@ -139,11 +140,11 @@ def prepare(stage,request):
         names=list(choices)
     context["actions"]=names
     system=("Robot. Image IDs are current regions. Choose the most useful action for the goal. "
-            "pickNa/b/c opens then grasps region N at different poses. placeN carries current load to N and releases. "
+            "grasp_N lifts item N, angle1_N and angle2_N try alternative grips. release_N transports and drops the current load at N. "
             "open/close act in place. move shifts 60 mm. Grip open 77, empty 0 mm. "
             "Rankings are uncertain. No sequence. Return JSON only.")
     if stage=="proposal":
-        system+=" Propose two distinct choices for now."
+        system+=" Propose two different actions to accomplish the goal now. Use the visual matches if relevant."
         schema={"oneOf":[dict(type="object",additionalProperties=False,required=keys,
                 properties=dict(first=dict(type="string",enum=[k]),
                 second=dict(type="string",enum=[n for n in names if n!=k]))) for k in names]}

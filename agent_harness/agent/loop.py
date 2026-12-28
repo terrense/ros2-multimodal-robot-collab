@@ -337,7 +337,7 @@ class ClosedLoop:
                 return self._client.poll(command_id)
             if self._interrupt_event.is_set() or self._cancelled.is_set():
                 return None
-            time.sleep(self._wait_poll_s)
+            self._cancelled.wait(self._wait_poll_s)
 
     def _view(self) -> dict | None:
         """The view the policy decides from, shaped by the condition.
@@ -390,7 +390,7 @@ class ClosedLoop:
         """
         deadline = time.monotonic() + self._max_observe_wait
         while time.monotonic() < deadline:
-            time.sleep(self._observe_interval)
+            self._cancelled.wait(self._observe_interval)
             view = self._view()
             if view is not None:
                 return view
