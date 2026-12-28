@@ -47,6 +47,18 @@ def hold_state(data):
     if recovery._held(data):
         return "supported"
     motion = data.get("execution") or {}
+    gap = data["opening_mm"]
+    # Mid-gap and a failed release are conflicting evidence. Neither a blank
+    # image nor a sent command warrants reopening during the next approach.
+    if 5 < gap < 70 and (
+        data.get("identity") is not None
+        or (
+            motion.get("skill") in {"release", "open"}
+            and motion.get("status") not in {None, "reached"}
+            and gap == motion.get("opening_mm")
+        )
+    ):
+        return "uncertain"
     stroke = data.get("stroke") or {}
     if (
         motion.get("skill") == "grasp"

@@ -54,3 +54,31 @@ def test_raise_reentry_is_bounded(overshoot):
     invalid = dict(skill="move", args=dict(x=0, y=30, z=0))
     assert not next(arm.execute(s, invalid, remaining=200)).any()
     assert arm.receipt()["status"] == "out_of_bounds"
+
+
+def test_blocked_release_keeps_the_reference_but_does_not_assert_identity(monkeypatch):
+    from agent_harness.manipulation import compact, geometry3d
+
+    monkeypatch.setattr(geometry3d, "augment", lambda *args: None)
+
+    class Engine:
+        def verify(self, before, current, candidate, phrase):
+            assert before == "source" and candidate["id"] == 15
+            return {"status": "uncertain"}
+
+    o = grounding.Observer(Engine(), {})
+    target = dict(u=411, v=450, height=54, yaw=0)
+    region = dict(id=15, grasp_hypotheses=[target])
+    o.remember("source", {"regions": [region]}, dict(skill="grasp", args=target))
+    o.remember("held", {}, {"skill": "release"})
+    d = dict(regions=[], opening_mm=38, carried=False, hand_pixels=0,
+             execution=dict(skill="release", status="blocked", opening_mm=38))
+    assert compact.hold_state(d) == "uncertain"
+    o.enrich("after", d)
+    assert d["identity"]["status"] == "uncertain" and o.reference is not None
+    assert compact.hold_state(dict(d, execution={"skill": "wait"})) == "uncertain"
+    opened = dict(regions=[], opening_mm=77, carried=False,
+                  execution=dict(skill="open", status="reached", opening_mm=77))
+    o.enrich("open", opened)
+    assert "identity" not in opened and o.reference is None
+    assert compact.hold_state(opened) == "unconfirmed"

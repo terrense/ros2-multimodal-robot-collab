@@ -63,9 +63,8 @@ class Observer:
                 if a in region.get("grasp_hypotheses", []):
                     self.reference = (sensors, region)
                     break
-        elif action["skill"] in ("open", "release"):
-            self.reference = None
-            self.identity = None
+        # Sending an open or transport request is not evidence of release.
+        # Preserve appearance until an actual aperture reading refutes a load.
 
     def enrich(self, sensors, data):
         from . import geometry3d
@@ -85,7 +84,11 @@ class Observer:
                     before, sensors, region, self.phrases.get("subject", "")
                 )
             else:
-                self.identity = {"status": "uncertain"}
+                self.identity = (
+                    {"status": "uncertain"}
+                    if data.get("execution", {}).get("skill") == "grasp"
+                    else None
+                )
                 self.reference = None
         if self.identity is not None:
             data["identity"] = self.identity
