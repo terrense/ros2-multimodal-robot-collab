@@ -72,6 +72,31 @@ def hold_state(data):
     return "unconfirmed"
 
 
+def suppress(action, data, failures):
+    """A progressing transit may be offered once more, never auto-executed."""
+    recent = failures[-2:]
+    matches = [f for f in recent if f["action"] == action]
+    if not matches:
+        return False
+    rec = data.get("execution") or {}
+    last = matches[-1]
+    err = rec.get("error_mm") or []
+    if (
+        len(matches) == 1
+        and last == recent[-1]
+        and last["suspect"] == rec.get("status") == "blocked"
+        and action["skill"] == rec.get("skill") == "grasp"
+        and rec.get("stage") == "transit"
+        and data["opening_mm"] >= 70
+        and len(err) == 3
+        and last.get("moved_mm", 0) > max(10, 2 * sum(x*x for x in err) ** 0.5)
+    ):
+        return False
+    veto = {"blocked", "timeout", "out_of_bounds", "empty_closure", "no_motion",
+            "insufficient_budget"}
+    return any(f["suspect"] in veto for f in matches)
+
+
 def available(request):
     """Before proposing, avoid a known blockage or reopening a loaded jaw.
 
@@ -90,19 +115,7 @@ def available(request):
             return False
         if action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
             return False
-        return not any(
-            f["action"] == action
-            and f["suspect"]
-            in {
-                "blocked",
-                "timeout",
-                "out_of_bounds",
-                "empty_closure",
-                "no_motion",
-                "insufficient_budget",
-            }
-            for f in previous
-        )
+        return not suppress(action, data, previous)
 
     return {k: v for k, v in choices.items() if allowed(v)}
 

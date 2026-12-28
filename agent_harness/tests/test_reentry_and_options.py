@@ -82,3 +82,19 @@ def test_blocked_release_keeps_the_reference_but_does_not_assert_identity(monkey
     o.enrich("open", opened)
     assert "identity" not in opened and o.reference is None
     assert compact.hold_state(opened) == "unconfirmed"
+
+
+def test_only_progressing_transit_may_reoffer_a_blocked_option():
+    from agent_harness.manipulation import compact
+
+    pick = dict(skill="grasp", args=dict(u=303, v=532, height=46, yaw=0))
+    failure = dict(action=pick, suspect="blocked", moved_mm=101)
+    rec = dict(skill="grasp", stage="transit", status="blocked", error_mm=[8, 1, -4])
+    data = dict(execution=rec, opening_mm=79)
+    assert not compact.suppress(pick, data, [failure])
+    assert compact.suppress(pick, data, [failure, failure])
+    assert compact.suppress(pick, data, [dict(failure, moved_mm=3)])
+    assert compact.suppress(pick, data, [dict(failure, suspect="out_of_bounds")])
+    assert compact.suppress(pick, dict(data, opening_mm=39), [failure])
+    assert compact.suppress(pick, dict(data, execution=dict(rec, stage="descend")), [failure])
+    assert compact.suppress(pick, dict(data, execution=dict(rec, skill="move")), [failure])

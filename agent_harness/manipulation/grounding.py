@@ -119,19 +119,7 @@ def actions(request):
                 continue
             if action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 continue
-            if any(
-                f["action"] == action
-                and f["suspect"]
-                in {
-                    "blocked",
-                    "timeout",
-                    "out_of_bounds",
-                    "no_motion",
-                    "insufficient_budget",
-                    "empty_closure",
-                }
-                for f in memory["failures"][-2:]
-            ):
+            if compact.suppress(action, data, memory["failures"]):
                 continue
         allowed[name] = action
     if len(allowed) < 2:
