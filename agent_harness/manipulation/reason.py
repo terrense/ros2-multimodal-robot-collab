@@ -13,6 +13,14 @@ def public(history,frame,rua):
     result=dict(view=frame,history=past)
     if rua:
         result["memory"]=recovery.prepare(history,frame)
+        if history:
+            previous=history[-1]["action"]["skill"]
+            streak=0
+            for row in reversed(history):
+                if row["action"]["skill"]!=previous: break
+                streak+=1
+            result["memory"]["last_skill"]=previous
+            result["memory"]["consecutive"]=streak
     return result
 
 def candidates(raw):

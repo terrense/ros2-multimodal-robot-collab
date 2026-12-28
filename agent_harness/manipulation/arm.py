@@ -1,4 +1,6 @@
-"""Bounded, incremental OSC skills using public end-effector telemetry only."""
+"""Bounded OSC skills. All progress checks use the public end-effector sensors."""
+from copy import deepcopy
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -6,62 +8,218 @@ from . import rig
 from .vision import locate
 
 
+class _Stop(Exception):
+    """An interrupted motion must never fall through to the next gripper command."""
+
+
+def _millimetres(x):
+    return np.rint(np.asarray(x) * 1000).astype(int).tolist()
+
+
 class Arm:
+    # Finger-pad-scale tolerances, relative to the working surface. A low
+    # requested centre is raised to leave clearance for the fingertips.
+    XY_TOL = .005
+    Z_TOL = .006
+    ROT_TOL = .06
+    MIN_GRASP_Z = .021
+    STALL_STEPS = 6
+
     def __init__(self):
         self.grip = -1
         self.yaw = 0
+        self._report = {}
 
-    def target(self, s, xyz, limit=36):
-        lo, hi = np.array(rig.LIMITS).T / 1000
-        p = np.clip(np.asarray(xyz), lo, hi)
+    def receipt(self):
+        """Detached integer telemetry. 'reached' does not imply task success."""
+        return deepcopy(self._report)
+
+    def _orientation_error(self, s):
         ref = Rotation.from_euler("z", self.yaw, degrees=True) * Rotation.from_quat([1, 0, 0, 0])
+        return (ref * Rotation.from_quat(s["quat"]).inv()).as_rotvec()
+
+    def _read(self, s):
+        actual = _millimetres(s["pos"])
+        self._report.update(
+            actual_mm=actual,
+            error_mm=[x - y for x, y in zip(self._report["target_mm"], actual)],
+            orientation_error_mrad=round(float(np.linalg.norm(self._orientation_error(s))) * 1000),
+            opening_mm=round(float(s["opening"]) * 1000),
+        )
+
+    def _stage(self, s, stage, goal):
+        self._report.update(stage=stage, target_mm=_millimetres(goal))
+        self._read(s)
+
+    def _left(self):
+        return np.inf if self._budget is None else self._budget - self._report["steps"]
+
+    def _require(self, steps):
+        if self._left() < steps:
+            raise _Stop("insufficient_budget")
+
+    def _send(self, cmd):
+        self._require(1)
+        self._report["steps"] += 1
+        if cmd[-1]:
+            self._report["grip_changed"] |= self.grip != int(cmd[-1])
+            self.grip = int(cmd[-1])
+        s = yield cmd
+        self._read(s)
+        return s
+
+    @staticmethod
+    def _check_bounds(goal):
+        lo, hi = np.asarray(rig.LIMITS).T / 1000
+        if not np.all(np.isfinite(goal)):
+            raise ValueError("non-finite goal")
+        if np.any(goal < lo - 1e-9) or np.any(goal > hi + 1e-9):
+            raise _Stop("out_of_bounds")
+
+    @staticmethod
+    def _travel_steps(start, end):
+        # Conservative lower estimate for a planning hint, never a guarantee.
+        return 2 + int(np.ceil(np.max(np.abs(np.subtract(start, end))) / .020))
+
+    def target(self, s, xyz, limit=36, *, stage="move", reserve=0, grip=None):
+        goal = np.asarray(xyz, dtype=float)
+        self._stage(s, stage, goal)
+        self._check_bounds(goal)
         stable = 0
-        for _ in range(limit):
-            dp = p - s["pos"]
-            dr = (ref * Rotation.from_quat(s["quat"]).inv()).as_rotvec()
-            stable = stable + 1 if np.linalg.norm(dp) < .004 and np.linalg.norm(dr) < .04 else 0
+        best, stale = np.inf, 0
+        for n in range(limit + 1):
+            dp = goal - s["pos"]
+            dr = self._orientation_error(s)
+            angle = float(np.linalg.norm(dr))
+            near = (np.linalg.norm(dp[:2]) <= self.XY_TOL and
+                    abs(dp[2]) <= self.Z_TOL and angle <= self.ROT_TOL)
+            stable = stable + 1 if near else 0
             if stable >= 2:
-                break
-            s = yield np.r_[np.clip(dp*36, -1, 1), np.clip(dr*3, -.6, .6), self.grip]
-        return s
-
-    def keep(self, s, n):
-        for _ in range(n):
-            s = yield np.array([0., 0., 0., 0., 0., 0., self.grip])
-        return s
-
-    def execute(self, s, action):
-        name, a = action["skill"], action["args"]
-        if name == "wait":
-            yield from self.keep(s, a["steps"])
-        elif name in ("open", "close"):
-            self.grip = 1 if name == "close" else -1
-            yield from self.keep(s, 12)
-        elif name == "move":
-            yield from self.target(s, s["pos"] + np.array([a[k] for k in "xyz"]) / 1000)
-        elif name in ("grasp", "release"):
-            x, y, z = locate(a["u"], a["v"], a["height"])
-            if name == "grasp":
-                self.grip = -1
-                self.yaw = a["yaw"]
-            clearance = z + a.get("clearance", 0) / 1000
-            travel = max(.216, z + .09, clearance, s["pos"][2])
-            if s["pos"][2] < travel - .02:
-                s = yield from self.target(s, [*s["pos"][:2], travel])
-            s = yield from self.target(s, [x, y, travel])
-            if name == "grasp":
-                if s.get("images"):
-                    from .rgb import refine
-                    x, y, z = refine(s, (x, y, z))
-                s = yield from self.target(s, [x, y, max(.021, z)])
-                self.grip = 1
-                s = yield from self.keep(s, 13)
-                yield from self.target(s, [x, y, max(.225, z + .13)])
+                return s
+            # Account for a turn in place as progress. A stationary or oscillating
+            # pose outside tolerance cannot be converted into a completed phase.
+            distance = float(np.linalg.norm(dp)) + .05 * angle
+            if distance < best - .001:
+                best, stale = distance, 0
             else:
-                # Preserve clearance on the transit leg, then spend bounded
-                # time on final descent so a small residual cannot stall opening.
-                s = yield from self.target(s, [x, y, clearance], limit=18)
-                self.grip = -1
-                yield from self.keep(s, 14)
-        else:
+                stale += 1
+            if not near and stale >= self.STALL_STEPS:
+                raise _Stop("blocked")
+            if n == limit:
+                raise _Stop("timeout")
+            self._require(1 + reserve)
+            cmd = np.r_[np.clip(dp * 36, -1, 1), np.clip(dr * 3, -.6, .6),
+                        self.grip if grip is None else grip]
+            s = yield from self._send(cmd)
+
+    def keep(self, s, n, *, grip=None):
+        self._require(n)
+        command = self.grip if grip is None else grip
+        for _ in range(n):
+            s = yield from self._send(np.array([0., 0., 0., 0., 0., 0., command]))
+        return s
+
+    def _jaw(self, s, close, n, goal=None):
+        self._stage(s, "close" if close else "open", s["pos"] if goal is None else goal)
+        s = yield from self.keep(s, n, grip=1 if close else -1)
+        opening = self._report["opening_mm"]
+        if close and opening >= 70:
+            raise _Stop("close_unconfirmed")
+        if not close and opening < 70:
+            raise _Stop("open_unconfirmed")
+        return s
+
+    def _plan(self, s, name, a):
+        start = np.asarray(s["pos"])
+        if name in ("wait", "open", "close"):
+            n = a["steps"] if name == "wait" else 12
+            if n < 1:
+                raise ValueError("positive hold duration required")
+            self._report["estimated_steps"] = n
+            if name == "wait":
+                self._stage(s, "wait", start)
+                yield from self.keep(s, n)
+            else:
+                yield from self._jaw(s, name == "close", n)
+            return
+        if name == "move":
+            goal = start + np.array([a[k] for k in "xyz"]) / 1000
+            self._report["estimated_steps"] = self._travel_steps(start, goal)
+            self._stage(s, "move", goal)
+            self._require(self._report["estimated_steps"])
+            yield from self.target(s, goal)
+            return
+        if name not in ("grasp", "release"):
             raise ValueError("unknown skill")
+
+        grasp = name == "grasp"
+        x, y, z = locate(a["u"], a["v"], a["height"])
+        goal = np.array([x, y, max(self.MIN_GRASP_Z, z) if grasp else z + a["clearance"] / 1000])
+        travel = max(.216, z + .09, goal[2], start[2])
+        hover = np.array([x, y, travel])
+        raised = np.array([*start[:2], travel]) if start[2] < travel - .02 else start
+        lift_z = max(.225, z + .13)
+        opening_steps = 14
+        closing_steps = 13
+        reserve = (closing_steps + self._travel_steps(goal[2], lift_z)) if grasp else opening_steps
+        estimate = (self._travel_steps(raised, hover) + self._travel_steps(hover, goal) + reserve)
+        if raised is not start:
+            estimate += self._travel_steps(start, raised)
+        self._report["estimated_steps"] = estimate
+        self._stage(s, "guard", goal)
+        self._check_bounds(goal)
+        self._check_bounds(hover)
+        self._require(estimate)
+        if grasp:
+            self.yaw = a["yaw"]
+        # During a release, never issue an opening pulse on the way to the goal.
+        # A fresh client may not know the active setpoint, so hold it with zero.
+        transit_grip = -1 if grasp else max(0, self.grip)
+        if raised is not start:
+            s = yield from self.target(s, raised, stage="raise", reserve=reserve, grip=transit_grip)
+        # A long horizontal move can exceed 36 steps, even with a clear path.
+        transit_limit = max(36, self._travel_steps(raised, hover) * 2 + 8)
+        s = yield from self.target(s, hover, limit=transit_limit, stage="transit",
+                                   reserve=reserve, grip=transit_grip)
+        if grasp:
+            if s.get("images"):
+                from .rgb import refine
+                x, y, z = refine(s, (x, y, z))
+                goal = np.array([x, y, max(self.MIN_GRASP_Z, z)])
+            if self._report["opening_mm"] < 70:
+                raise _Stop("open_unconfirmed")
+        s = yield from self.target(s, goal, stage="descend", reserve=reserve, grip=transit_grip)
+        if not grasp:
+            yield from self._jaw(s, False, opening_steps, goal)
+            return
+        self._require(reserve)
+        s = yield from self._jaw(s, True, closing_steps, goal)
+        if self._report["opening_mm"] <= 5:
+            raise _Stop("empty_closure")
+        yield from self.target(s, [x, y, lift_z], stage="lift")
+        if self._report["opening_mm"] <= 5:
+            raise _Stop("empty_closure")
+        if self._report["opening_mm"] >= 70:
+            raise _Stop("close_unconfirmed")
+
+    def execute(self, s, action, remaining=None):
+        """Yield bounded 7D OSC controls for one skill, consuming only fresh public sensors.
+
+        Pass a positive remaining control horizon when known. A rejected action
+        consumes one neutral control if no control has yet been sent. A zero
+        gripper increment preserves the existing Panda finger setpoint.
+        """
+        if remaining is not None and (type(remaining) is not int or remaining < 1):
+            raise ValueError("remaining must be a positive integer or None")
+        self._budget = remaining
+        self._report = dict(skill=action["skill"], status="running", steps=0,
+                            estimated_steps=0, grip_changed=False)
+        self._stage(s, "guard", s["pos"])
+        try:
+            yield from self._plan(s, action["skill"], action["args"])
+        except _Stop as stopped:
+            self._report["status"] = str(stopped)
+            if self._report["steps"] == 0:
+                yield from self._send(np.zeros(7))
+            return
+        self._report["status"] = "reached"

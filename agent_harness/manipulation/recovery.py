@@ -34,6 +34,12 @@ def _frame(frame, seq):
            and all(type(d[k]) is int for k in ("opening_mm", "remaining", "hand_pixels"))
            and 0 <= d["hand_pixels"] <= 1000 and min(d["opening_mm"], d["remaining"]) >= 0)
     d.update(xyz_mm=_vec(src["xyz_mm"]), seq=seq, regions=[])
+    receipt = src.get("execution")
+    if receipt is not None:
+        _check(isinstance(receipt, dict) and receipt.get("status") in
+               {"reached","blocked","timeout","empty_closure","close_unconfirmed",
+                "open_unconfirmed","insufficient_budget","out_of_bounds"})
+        d["motion_status"]=receipt["status"]
     stroke = src.get("stroke")
     if stroke is not None:
         _check(type(stroke) is dict and type(stroke["lift_mm"]) is int)
@@ -103,6 +109,10 @@ def _evidence(before, action, after):
         suspect = "hold_signal_lost"
     elif skill == "move" and max(map(abs, args.values())) >= 15 and shift < 4:
         suspect = "no_motion"
+    # Failed approach, interruption and unverified closure cannot certify a lift.
+    status = after.get("motion_status")
+    if status and status != "reached":
+        suspect, supported = status, False
     return dict(seq=before["seq"], action=action, opening_mm=gap, moved_mm=shift,
                 carried=after["carried"], hand_pixels=after["hand_pixels"],
                 stroke=stroke, suspect=suspect, hold_supported=supported)
@@ -181,7 +191,7 @@ def _recall(records, current):
 def _repeat_empty(args, failures):
     count = 0
     for item in failures:
-        if item["suspect"] != "empty_closure":
+        if item["suspect"] != "empty_closure" or item["action"]["skill"] != "grasp":
             continue
         old = item["action"]["args"]
         angle = abs(args["yaw"] - old["yaw"])
@@ -234,6 +244,8 @@ def _fit(d, args, target, failures):
         return -min(4, 1 + repeats), "近似位置、高度和角度曾空闭，重复结果不确定", fields
     if count > 1:
         return 0, "候选轮廓重叠，接触对象不确定", fields
+    if span > 77 and span * .30 <= lateral <= span * .52 and dz <= 20:
+        return 0, "靠近宽轮廓的边缘，壁厚和接触不可见", fields
     if span > 77 or span + 2 * lateral > 82:
         return -2, "估计夹持跨度或横向偏差超过开度余量", fields
     if miss > max(14, width // 2) or dz > max(20, width // 2):
@@ -274,12 +286,17 @@ class _World:
             target = [x + args[k] for x, k in zip(target, "xyz")]
         duration = _duration(d, action, target)
         self.advance(min(duration, d["remaining"]))
-        details = dict(duration_steps=duration)
+        details = dict(duration_steps=duration, target_mm=target,
+                       delta_mm=[x-y for x,y in zip(target,d["xyz_mm"],strict=True)])
+        if any(f["action"]==action and f["suspect"] in
+               {"blocked","timeout","out_of_bounds","no_motion","insufficient_budget"}
+               for f in self.failures[-2:]):
+            return -4,"最近同一指令已受阻，请重新观测或换方向",details
         if duration > d["remaining"]:
             return -3, "估计执行时间超过剩余步数，末态未知", details
         if skill in ("move", "grasp", "release") and not all(
                 lo <= n <= hi for n, (lo, hi) in zip(target, rig.LIMITS)):
-            return -3, "超出控制器包络，命令将被裁剪", details
+            return -3, "超出可达范围，控制器将拒绝执行", details
         if skill == "grasp":
             score, note, fit = _fit(d, args, target, self.failures)
             details.update(fit)
@@ -287,6 +304,8 @@ class _World:
                 self.held = True  # Hypothesis only. Must pass _evidence after execution.
             return score, note, details
         if skill in ("release", "open"):
+            if skill=="release" and d["opening_mm"]<=5 and not self.held:
+                return -3,"夹爪接近空闭，运输前需要核实持物",details
             was_held = self.held
             self.held = False
             return 0, ("预计解除夹持，落点待核验" if was_held else "未见可靠持物信号"), details

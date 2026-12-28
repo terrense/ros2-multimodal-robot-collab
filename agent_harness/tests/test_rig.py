@@ -23,8 +23,8 @@ class CalibrationTests(unittest.TestCase):
         rig.configure("floor")
 
     def test_public_offsets_only(self):
-        for profile, origin in (("floor", (0, 0, 0)), ("living", (0, 0, .41)),
-                                ("study", (-.20, 0, .867)), ("table", (0, 0, .90))):
+        for profile, origin in (("floor", (0, 0, 0)), ("living", (0, 0, .43676)),
+                                ("study", (-.20, 0, .88513)), ("table", (0, 0, .90))):
             rig.configure(profile)
             pos = [origin[0]+.03, -.04, origin[2]+.12]
             original = pos.copy()
@@ -104,5 +104,6 @@ class SensorTests(unittest.TestCase):
                 self.assertLessEqual(np.max(abs(cmd)), 1)
                 if cmd[-1] < 0:
                     break
+                s = dict(s, pos=s["pos"] + cmd[:3] * .012)
                 cmd = stream.send(s)
             self.assertEqual(cmd[-1], -1)

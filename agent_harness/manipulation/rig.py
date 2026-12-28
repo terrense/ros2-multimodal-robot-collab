@@ -8,14 +8,16 @@ from math import isfinite, pi, sqrt, tan
 
 # Public agentview poses (wxyz), workspace origins and 45 degree vertical FOV.
 # LIBERO 8f1084e, libero/libero/envs/problems/libero_*_manipulation.py.
-# The table and kitchen installations use identical calibration.
+# Table and kitchen have the same calibration. Living/study use the physical
+# plane of the published static box (centre + rotated vertical half-size),
+# independent of object placement and the task sampling reference height.
 _LOW = (.6182166934013367, .3432307541370392, .3432314395904541, .6182177066802979)
 _HIGH = (.6380177736282349, .3048497438430786, .30484986305236816, .6380177736282349)
 PROFILES = {
     "floor": ((0., 0., 0.), (.8965773716836134, 5.216182733499864e-7, .65), _LOW),
     "table": ((0., 0., .9), (.6586131746834771, 0., 1.6103500240372423), _HIGH),
-    "living": ((0., 0., .41), (.6065773716836134, 0., .96), _LOW),
-    "study": ((-.2, 0., .867), (.4586131746834771, 0., 1.6103500240372423), _HIGH),
+    "living": ((0., 0., .43676), (.6065773716836134, 0., .96), _LOW),
+    "study": ((-.2, 0., .88513), (.4586131746834771, 0., 1.6103500240372423), _HIGH),
 }
 SPAN = 2 * tan(pi / 8)
 LIMITS = ((-360, 320), (-410, 410), (15, 400))  # desk-relative mm

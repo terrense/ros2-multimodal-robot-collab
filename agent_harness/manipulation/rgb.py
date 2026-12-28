@@ -124,6 +124,8 @@ def observe(s):
     regions=[geometry(rgb,b) for b in rects]
     # Filter unphysical projections of overhead robot parts.
     pairs=[(b,r) for b,r in zip(rects,regions) if all(abs(n)<440 for n in r["xyz_mm"][:2])]
+    from .affordances import proposals
+    pairs=proposals(np.asarray(raw_base),pairs,geometry)
     base,near=Image.fromarray(rgb),Image.fromarray(eye)
     marked=raw_base.copy()
     pen=ImageDraw.Draw(marked)
@@ -136,6 +138,10 @@ def observe(s):
         a,b=round(r["u"]*256/999),round(r["v"]*256/999)
         pen.ellipse((a-2,b-2,a+2,b+2),outline="cyan",width=1)
         pen.text((min(240,(x+w)//3+1),y//3),str(i+1),fill="cyan",stroke_fill="black",stroke_width=1,font=marker)
+        if r.get("surface"):
+            m=r["surface"]
+            sx,sy=round(m["u"]*256/999),round(m["v"]*256/999)
+            pen.rectangle((sx-3,sy-3,sx+3,sy+3),outline="#fcaa32")
         left,up=i%4*300,i//4*324
         draw.rectangle((left+3,up+3,left+296,up+319),fill="#22334a")
         draw.text((left+10,up+4),f"#{i+1}    ({r['u']}, {r['v']})   ~{r['z_hint_mm']}mm",font=font,fill="cyan")

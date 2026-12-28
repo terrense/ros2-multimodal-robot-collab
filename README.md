@@ -1,3 +1,28 @@
+# RUA · 多模态机器人协作
+
+这个仓库维护参加评测的 **RUA 智能体**。从[单回合入口](agent_harness/manipulation/episode.py)跟踪一次决策，从[闭环运行时](agent_harness/agent/loop.py)检查动作怎样派发、记录和中断。只想开发策略时，可以跳过 ROS 2 和 Gazebo。
+
+| 想排查什么 | 从这里开始 |
+|---|---|
+| 认错物体、抓偏 | [双相机观测](agent_harness/manipulation/rgb.py) · [坐标标定](agent_harness/manipulation/rig.py) |
+| 末端没到位、没有松爪 | [技能控制器](agent_harness/manipulation/arm.py) · [工具回执](agent_harness/runtime/client.py) |
+| 重复失败、没有利用反馈 | [模型决策](agent_harness/manipulation/reason.py) · [反事实比较](agent_harness/manipulation/recovery.py) · [回合内恢复记忆](agent_harness/manipulation/bank.py) |
+
+**先做离线检查**。在仓库根目录运行以下命令，无需密钥，也不会启动仿真或连接机械臂。视觉测试需要 NumPy、SciPy、OpenCV 和 Pillow，缺包时检查跳过项。
+
+```sh
+python -m pytest -q -rs agent_harness/tests/test_rig.py agent_harness/tests/test_sensor_recovery.py
+```
+
+[目录分层与历史资产](docs/REPOSITORY_MAP.md) · [轻量检出脚本](scripts/checkout_rua_core.py) · [策略边界](agent_harness/manipulation/README.md) · [项目许可证](LICENSE)
+
+外部评测由独立的 `rua-crossbench` 连接第三方环境。策略仅使用公开指令与传感器信息。主库历史实验中的分数只适用于各自的协议。
+
+---
+
+<details>
+<summary><strong>历史工程资料</strong> · 展开查阅 ROS 2 部署、Gazebo 车间、旧基准、训练与校准记录</summary>
+
 <div align="center">
 
 # ROS2 Multimodal Robot Collaboration
@@ -948,3 +973,5 @@ python3 scripts/calibration_scene.py clear visual_occlusion  # 撤掉
 ## License
 
 Root project code is released under MIT. Third-party source directories keep their original licenses.
+
+</details>
