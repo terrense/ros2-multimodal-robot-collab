@@ -34,6 +34,10 @@ def _frame(frame, seq):
            and all(type(d[k]) is int for k in ("opening_mm", "remaining", "hand_pixels"))
            and 0 <= d["hand_pixels"] <= 1000 and min(d["opening_mm"], d["remaining"]) >= 0)
     d.update(xyz_mm=_vec(src["xyz_mm"]), seq=seq, regions=[])
+    if "identity" in src:
+        status = src["identity"]["status"]
+        _check(status in {"supported", "uncertain", "mismatch"})
+        d["identity"] = status
     receipt = src.get("execution")
     if receipt is not None:
         _check(isinstance(receipt, dict) and receipt.get("status") in
@@ -110,6 +114,10 @@ def _evidence(before, action, after):
     elif skill == "move" and max(map(abs, args.values())) >= 15 and shift < 4:
         suspect = "no_motion"
     # Failed approach, interruption and unverified closure cannot certify a lift.
+    if skill == "grasp" and after.get("identity") == "mismatch":
+        suspect, supported = "appearance_mismatch", False
+    elif supported and after.get("identity") == "uncertain":
+        suspect, supported = "inconclusive_identity", False
     status = after.get("motion_status")
     if status and status != "reached":
         suspect, supported = status, False
