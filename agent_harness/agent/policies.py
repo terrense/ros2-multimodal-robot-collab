@@ -114,6 +114,7 @@ Rules:
         system_prompt: str | None = None,
         temperature: float = 0.1,
         timeout_sec: float = 60.0,
+        transport: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         from .hosted_model import resolve_provider
 
@@ -122,6 +123,7 @@ Rules:
         self._system = system_prompt or self.SYSTEM_PROMPT
         self._temperature = temperature
         self._timeout_sec = timeout_sec
+        self._transport = transport
         self._tokens = 0
         self.receipts: list[dict[str, Any]] = []
 
@@ -140,7 +142,7 @@ Rules:
             ensure_ascii=False,
             default=str,
         )
-        answer = chat_json(
+        answer = (self._transport or chat_json)(
             prompt,
             system=self._system,
             provider=self._provider,
