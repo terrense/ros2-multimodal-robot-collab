@@ -69,6 +69,22 @@ class Guards(unittest.TestCase):
         prefix[0].update(action=ar,options=[ar])
         self.assertTrue(recovery.export_bank(prefix,frame(2)))
 
+    def test_uncertain_load_is_not_a_recovery(self):
+        prev=frame(0)
+        prev["data"].update(carried=False,hand_pixels=0,opening_mm=77)
+        a=compact.catalog(prev["data"])["grasp_1"]
+        f=frame(1)
+        f["data"].update(carried=False,hand_pixels=200,opening_mm=42,
+            execution=dict(status="reached",stage="lift",skill="grasp",opening_mm=42),
+            stroke=dict(low_xyz_mm=[-66,0,50],lift_mm=175))
+        req=reason.public([dict(frame=prev,action=a,options=[a])],f,True)
+        self.assertEqual(compact.hold_state(f["data"]),"uncertain")
+        self.assertNotIn("grasp_1",compact.available(req))
+        self.assertIn("open",compact.available(req))
+        self.assertFalse(req["memory"]["evidence"][0]["hold_supported"])
+        f["data"]["execution"]["status"]="blocked"
+        self.assertEqual(compact.hold_state(f["data"]),"unconfirmed")
+
     def test_cooldown_and_distinct_proposals(self):
         req=reason.public([],frame(0),True)
         req["memory"]["failures"]=[dict(action=compact.available(req)["move_y-"],suspect="blocked")]

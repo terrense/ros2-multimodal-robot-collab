@@ -34,6 +34,24 @@ def catalog(data):
     return unique
 
 
+def hold_state(data):
+    """Distinguish positive visual evidence from a one-frame load conflict.
+
+    A mid-gap after a completed pick and lift is reason to inspect before
+    reopening, never positive evidence for the recovery memory.
+    """
+    if recovery._held(data):
+        return "supported"
+    motion = data.get("execution") or {}
+    stroke = data.get("stroke") or {}
+    if (motion.get("skill") == "grasp" and motion.get("status") == "reached"
+            and motion.get("stage") == "lift" and stroke.get("lift_mm", 0) >= 40
+            and 5 < data["opening_mm"] < 70
+            and data["opening_mm"] == motion.get("opening_mm")):
+        return "uncertain"
+    return "unconfirmed"
+
+
 def available(request):
     """Before proposing, avoid a known blockage or reopening a loaded jaw.
 
@@ -45,7 +63,7 @@ def available(request):
     if "memory" not in request:
         return choices
     previous = request["memory"]["failures"][-2:]
-    held = recovery._held(data)
+    held = hold_state(data) in {"supported", "uncertain"}
     def allowed(action):
         if held and action["skill"] == "grasp":
             return False
@@ -61,7 +79,7 @@ def compact(stage,request):
     data=request["view"]["data"]
     choices=available(request)
     context=dict(goal=data["instruction"],xyz=data["xyz_mm"],gap=data["opening_mm"],
-                 possibly_carrying=recovery._held(data),budget=data["remaining"],
+                 possibly_carrying=hold_state(data) != "unconfirmed",hold_evidence=hold_state(data),budget=data["remaining"],
                  previous=request["history"],execution=data.get("execution"))
     context["visual_hints"]=[dict(id=r["id"],xy=[r["u"],r["v"]],shape=r["kind"],
         width=r["width_mm"],possible_surface=bool(r.get("surface"))) for r in data["regions"]]
@@ -71,6 +89,7 @@ def compact(stage,request):
             "release_N transports and drops at region N. open and close change the jaw in place. "
             "move changes one axis by 60 mm. +x is down the image, +y left, +z upwards. "
             "Gap ~78 means open, ~0 means empty closure. A completed motion need not accomplish the goal. "
+            "An uncertain hold means the aperture suggests a load but the image does not confirm it. "
             "Use the new images to check the effect. Return only a JSON object.")
     if "memory" in request:
         bank=request["memory"]
