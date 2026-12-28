@@ -165,6 +165,17 @@ class Arm:
         travel = max(0.216, z + 0.09, goal[2], start[2])
         hover = np.array([x, y, travel])
         raised = np.array([*start[:2], travel]) if start[2] < travel - 0.02 else start
+        # A disturbance can move the measured pose outside the command envelope.
+        # Only recover small lateral overshoots on the intermediate retreat. Never
+        # saturate a requested grasp, release, or free-motion endpoint.
+        if raised is not start:
+            lo, hi = np.asarray(rig.LIMITS[:2]).T / 1000
+            inside = np.clip(start[:2], lo, hi)
+            if np.linalg.norm(inside - start[:2]) > 0.020:
+                raise _Stop("out_of_bounds")
+            if not np.array_equal(inside, start[:2]):
+                raised[:2] = np.clip(inside, lo + self.XY_TOL, hi - self.XY_TOL)
+                self._report["retreat_mm"] = _millimetres(raised)
         lift_z = max(0.225, z + 0.13)
         opening_steps = 14
         closing_steps = 13

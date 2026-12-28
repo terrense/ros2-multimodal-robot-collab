@@ -30,7 +30,14 @@ def queries(instruction, reply):
     for name, value in data.items():
         if not isinstance(value, str):
             raise ValueError("invalid phrase")
-        value = re.sub(r"^(the|a|an) +", "", value.lower().strip())
+        value = value.lower().strip()
+        # Repair a copied imperative only at its article boundary. Reject invented text.
+        if value not in instruction.lower():
+            value = ""
+        if instruction.lower().startswith(value):
+            value = re.sub(r"^(?:[a-z]+ ){0,2}(?:the|a|an) +", "", value)
+        else:
+            value = re.sub(r"^(the|a|an) +", "", value)
         cleaned[name] = value if value in instruction.lower() and len(value) <= 72 else ""
     return cleaned
 
@@ -90,7 +97,9 @@ def actions(request):
     for r in data["regions"]:
         key = str(r["id"])
         for i, p in enumerate(r.get("grasp_hypotheses", [])[:3]):
-            result[("grasp_" if i == 0 else f"angle{i}_") + key] = dict(skill="grasp", args=p)
+            prefix = "rim" if r.get("grasp_mode") == "edge" else "grasp"
+            label = prefix if i == 0 else f"{prefix}_alt{i}" if prefix == "rim" else f"angle{i}"
+            result[label + "_" + key] = dict(skill="grasp", args=p)
         goal = r.get("surface") or dict(u=r["u"], v=r["v"], height=r["z_hint_mm"], clearance=95)
         result["release_" + key] = dict(skill="release", args=goal)
     for key, action in compact.catalog(dict(data, regions=[])).items():
@@ -137,6 +146,23 @@ def menu(request):
     return available, evidence
 
 
+def visual_option(request, choices):
+    """One additional semantic hypothesis. It cannot replace a model proposal."""
+    if "memory" not in request:
+        return None
+    d = request["view"]["data"]
+    candidates = []
+    for role, skill in (("subject", "grasp"), ("destination", "release")):
+        match = d.get("matches", {}).get(role, {})
+        if match.get("status") != "candidate" or match.get("best_id") is None:
+            continue
+        for key, action in choices.items():
+            if action["skill"] == skill and key.endswith("_" + str(match["best_id"])):
+                candidates.append((match["margin_milli"], key))
+                break
+    return max(candidates)[1] if candidates else None
+
+
 def prepare(stage, request):
     choices, evidence = menu(request)
     data = request["view"]["data"]
@@ -152,13 +178,9 @@ def prepare(stage, request):
     if "memory" in request:
         context["visible_phrases"] = data.get("language", {})
         context["CLIP_region_ranking"] = evidence
-        context["object_matches"] = {
-            role: [
-                dict(region=i, commands=[k for k in choices if k.endswith("_" + str(i))])
-                for i in ids[:2]
-            ]
-            for role, ids in evidence.items()
-        }
+        tip = visual_option(request, choices)
+        if tip:
+            context["visual_candidate"] = tip
         context["appearance"] = data.get("identity", {}).get("status", "unknown")
         m = request["memory"]
         context["failures"] = [e["suspect"] for e in m["failures"]]
@@ -173,13 +195,20 @@ def prepare(stage, request):
         ]
     else:
         names = list(choices)
+    context["shapes_by_id"] = {str(r["id"]): r["kind"] for r in data["regions"]}
     context["actions"] = names
     system = (
         "Robot. Image IDs are current regions. Choose the most useful action for the goal. "
         "grasp_N lifts item N, angle1_N and angle2_N try alternative grips. release_N transports and drops the current load at N. "
-        "open/close act in place. move shifts 60 mm. Grip open 77, empty 0 mm. "
+        "rim actions pinch just the edge of a wide region. open/close act in place. "
+        "move shifts 60 mm. Grip open 77, empty 0 mm. "
         "Rankings are uncertain. No sequence. Return JSON only."
     )
+    if stage == "selection":
+        system += (
+            " Evaluate the visual candidate alongside the other choices. Geometry scores "
+            "do not measure identity. Choose for the named object and the observed load."
+        )
     if stage == "proposal":
         system += " Propose two different actions to accomplish the goal now. Use the visual matches if relevant."
         schema = {
@@ -220,6 +249,9 @@ def expand(stage, request, reply):
         raise ValueError("duplicate action")
     chosen = [vocabulary[obj[k]] for k in keys]
     if stage == "proposal":
+        extra = visual_option(request, vocabulary)
+        if extra and vocabulary[extra] not in chosen:
+            chosen.append(vocabulary[extra])
         return json.dumps(dict(options=chosen))
     if stage == "selection":
         return json.dumps(dict(selected=request["proposed"].index(chosen[0]), reason=obj["first"]))
