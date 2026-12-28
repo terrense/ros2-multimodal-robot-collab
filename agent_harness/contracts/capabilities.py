@@ -120,11 +120,9 @@ class CapabilityRegistry:
 
     @classmethod
     def load(cls, repo_root: Path) -> CapabilityRegistry:
-        """Union of ``skills/*/schema.json`` and ``agent_env/schemas/agent_skills.json``."""
+        """Load public robot skill descriptors from the supplied checkout."""
         registry = cls()
         for descriptor in _load_ros_descriptors(repo_root):
-            registry.add(descriptor)
-        for descriptor in _load_l1_descriptors(repo_root):
             registry.add(descriptor)
         return registry
 
@@ -144,22 +142,3 @@ def _load_ros_descriptors(repo_root: Path) -> Iterable[CapabilityDescriptor]:
                 platform="ros2",
                 composite=(skill, action) in _COMPOSITE_ACTIONS,
             )
-
-
-def _load_l1_descriptors(repo_root: Path) -> Iterable[CapabilityDescriptor]:
-    path = repo_root / "agent_env" / "schemas" / "agent_skills.json"
-    if not path.exists():
-        return
-    with path.open("r", encoding="utf-8") as handle:
-        schema = json.load(handle)
-    for name, spec in (schema.get("actions") or {}).items():
-        skill, _, action = name.partition(".")
-        if not action:
-            raise ValueError(f"L1 action {name!r} is not in 'skill.action' form")
-        yield CapabilityDescriptor.from_schema_action(
-            skill,
-            action,
-            spec,
-            platform="l1",
-            composite=(skill, action) in _COMPOSITE_ACTIONS,
-        )

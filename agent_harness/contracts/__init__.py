@@ -18,12 +18,10 @@ Design rules, in order of importance:
 from __future__ import annotations
 
 from .adapters import (
-    action_from_request,
     execution_status_from_ros_goal_status,
     receipt_for_rejected_goal,
     receipt_from_ros_action_result,
     receipt_from_step_result,
-    request_from_agent_env,
 )
 from .capabilities import CapabilityRegistry, UnsupportedCapability
 from .ids import (
@@ -65,7 +63,6 @@ __all__ = [
     "StaleSnapshot",
     "TaskOutcome",
     "UnsupportedCapability",
-    "action_from_request",
     "all_schemas",
     "can_transition",
     "execution_status_from_ros_goal_status",
@@ -77,7 +74,6 @@ __all__ = [
     "receipt_from_ros_action_result",
     "receipt_from_step_result",
     "register_frame",
-    "request_from_agent_env",
     "require_transition",
     "validate_identifier",
 ]

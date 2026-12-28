@@ -1,0 +1,9 @@
+# Offline RUA runtime + CPU CI. Weights and ROS 2 are provisioned separately.
+numpy==1.26.4
+scipy==1.15.3
+opencv-python-headless==4.10.0.84
+Pillow==11.3.0
+onnxruntime==1.21.1
+tokenizers==0.21.2
+pytest==8.4.2
+ruff==0.17.4

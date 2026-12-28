@@ -1,4 +1,5 @@
 """One disposable, sensor-only episode over newline JSON. No API credentials."""
+
 import json
 import sys
 import time
@@ -9,7 +10,9 @@ MAX_LINE = 262144
 
 
 def _canonical(obj):
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(
+        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
 
 
 def send(obj):
@@ -43,14 +46,20 @@ def receive():
 
 def next_frame(seq, budget):
     msg = receive()
-    if (seq >= budget or set(msg) != {"seq", "data"} or type(msg["seq"]) is not int
-            or msg["seq"] != seq or type(msg["data"]) is not dict):
+    if (
+        seq >= budget
+        or set(msg) != {"seq", "data"}
+        or type(msg["seq"]) is not int
+        or msg["seq"] != seq
+        or type(msg["data"]) is not dict
+    ):
         raise ValueError("unexpected observation")
     return msg
 
 
 def ask(payload):
     from .protocol import interpret
+
     send(dict(op="ask", **payload))
     reply = receive()
     if set(reply) != {"raw"} or type(reply["raw"]) is not str:
@@ -63,7 +72,8 @@ def bare(budget):
     for seq in range(budget + 1):
         frame = next_frame(seq, budget)
         from .reason import public
-        action = ask(public(history,frame,False))
+
+        action = ask(public(history, frame, False))
         send(dict(op="act", action=action))
         history = (history + [dict(frame=frame, action=action)])[-2:]
 
@@ -73,8 +83,10 @@ class BrokerBackend:
 
     def __init__(self, budget):
         from agent_harness.runtime import SnapshotBuilder
-        self.builder = SnapshotBuilder(sensor_id="public", calibration_version="1",
-                                       frame_id="map", clock=time.monotonic)
+
+        self.builder = SnapshotBuilder(
+            sensor_id="public", calibration_version="1", frame_id="map", clock=time.monotonic
+        )
         self.budget = budget
         self.history = []
         self.current = None
@@ -82,7 +94,8 @@ class BrokerBackend:
 
     def payload(self):
         from .reason import public
-        return public(self.history,self.current,True)
+
+        return public(self.history, self.current, True)
 
     def observe(self):
         if self.pending is not None:
@@ -98,29 +111,38 @@ class BrokerBackend:
         if _canonical(payload) != _canonical(self.payload()):
             raise ValueError("invalid policy view")
         from .reason import deliberate
-        def transact(stage,data):
-            send(dict(op=stage,**data))
-            reply=receive()
-            if set(reply)!={"raw"} or type(reply["raw"])!=str:
+
+        def transact(stage, data):
+            send(dict(op=stage, **data))
+            reply = receive()
+            if set(reply) != {"raw"} or type(reply["raw"]) is not str:
                 raise ValueError("invalid answer")
             return reply["raw"]
-        self.pending,self.options=deliberate(payload,self.history,self.current,transact)
+
+        self.pending, self.options = deliberate(payload, self.history, self.current, transact)
         return dict(capability="robot." + self.pending["skill"], arguments=self.pending["args"])
 
     def execute(self, request):
         from agent_harness.contracts import ExecutionReceipt, ExecutionStatus
+
         action = dict(skill=request.capability.removeprefix("robot."), args=request.arguments)
         if _canonical(action) != _canonical(self.pending):
             raise ValueError("action mismatch")
         send(dict(op="act", action=action))
-        entry=dict(frame=self.current, action=action)
-        if self.options is not None:entry["options"]=self.options
+        entry = dict(frame=self.current, action=action)
+        if self.options is not None:
+            entry["options"] = self.options
         self.history.append(entry)
         self.pending = None
-        return ExecutionReceipt(episode_id=request.episode_id, command_id=request.command_id,
-                                execution_status=ExecutionStatus.COMPLETED, call_ok=True,
-                                physical_effect_verified=None, result={"sent": True},
-                                resource_key=request.resource_key)
+        return ExecutionReceipt(
+            episode_id=request.episode_id,
+            command_id=request.command_id,
+            execution_status=ExecutionStatus.COMPLETED,
+            call_ok=True,
+            physical_effect_verified=None,
+            result={"sent": True},
+            resource_key=request.resource_key,
+        )
 
     def close(self):
         pass
@@ -132,6 +154,7 @@ def rua(budget):
     from agent_harness.agent.policies import HostedModelPolicy
     from agent_harness.contracts import CapabilityDescriptor, CapabilityRegistry
     from agent_harness.runtime import ExecutionLedger, ToolClient
+
     from .protocol import SKILLS
 
     backend = BrokerBackend(budget)
@@ -139,19 +162,37 @@ def rua(budget):
     # normalized answer and validates it against the registered capabilities.
     capabilities = ["robot." + name for name in SKILLS]
     registry = CapabilityRegistry(
-        CapabilityDescriptor(name=name, resource_key="robot", available_in=frozenset({"l1"}),
-                             risk="simulation", mutates_world=True, timeout_s=30.)
+        CapabilityDescriptor(
+            name=name,
+            resource_key="robot",
+            available_in=frozenset({"l1"}),
+            risk="simulation",
+            mutates_world=True,
+            timeout_s=30.0,
+        )
         for name in capabilities
     )
     ledger = ExecutionLedger(Path("/tmp/local.sqlite"))
     client = ToolClient(backend, registry, platform="l1", max_workers=1, ledger=ledger)
     try:
-        policy = HostedModelPolicy(capabilities, provider="deepseek", transport=backend.chat,
-                                   system_prompt="Use the public observation broker.")
-        loop = ClosedLoop(policy=policy, registry=registry, client=client,
-                          observe=backend.observe, episode_id=uuid.uuid4().hex,
-                          platform="l1", condition=LOOP_RECEIPTS_RECOVERY,
-                          budgets=Budgets(max_turns=budget), now=time.monotonic, wait_poll_s=.001)
+        policy = HostedModelPolicy(
+            capabilities,
+            provider="deepseek",
+            transport=backend.chat,
+            system_prompt="Use the public observation broker.",
+        )
+        loop = ClosedLoop(
+            policy=policy,
+            registry=registry,
+            client=client,
+            observe=backend.observe,
+            episode_id=uuid.uuid4().hex,
+            platform="l1",
+            condition=LOOP_RECEIPTS_RECOVERY,
+            budgets=Budgets(max_turns=budget),
+            now=time.monotonic,
+            wait_poll_s=0.001,
+        )
         send({"listening": True})
         loop.run()
         # Both clients normally end on the explicit end message, even at budget.
@@ -164,8 +205,12 @@ def rua(budget):
 def main():
     try:
         hello = receive()
-        if (set(hello) != {"policy", "budget"} or hello["policy"] not in ("bare", "rua")
-                or type(hello["budget"]) is not int or hello["budget"] <= 0):
+        if (
+            set(hello) != {"policy", "budget"}
+            or hello["policy"] not in ("bare", "rua")
+            or type(hello["budget"]) is not int
+            or hello["budget"] <= 0
+        ):
             raise ValueError("invalid policy config")
         if hello["policy"] == "bare":
             send({"listening": True})

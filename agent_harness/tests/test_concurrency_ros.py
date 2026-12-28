@@ -119,10 +119,16 @@ def rig():
         pick.stop()
 
 
-def _request(resource_key: str, command_id: str, capability: str = "navigation.navigate_to_station") -> ActionRequest:
+def _request(
+    resource_key: str, command_id: str, capability: str = "navigation.navigate_to_station"
+) -> ActionRequest:
     arguments = {"station_id": "station_a", "reason": "concurrency test"}
     if capability.startswith("manipulation."):
-        arguments = {"tool_id": "wrench", "source_frame": "tool_shelf", "target_frame": "handover_zone"}
+        arguments = {
+            "tool_id": "wrench",
+            "source_frame": "tool_shelf",
+            "target_frame": "handover_zone",
+        }
     return ActionRequest(
         episode_id="ep-concurrency",
         command_id=command_id,
@@ -137,7 +143,9 @@ NAV_PAYLOAD = {"station_id": "station_a", "reason": "concurrency test"}
 PICK_PAYLOAD = {"tool_id": "wrench", "source_frame": "tool_shelf", "target_frame": "handover_zone"}
 
 
-def _dispatch(executor, endpoint: str, ros_type: str, resource_key: str, command_id: str, payload: dict) -> None:
+def _dispatch(
+    executor, endpoint: str, ros_type: str, resource_key: str, command_id: str, payload: dict
+) -> None:
     record = ToolCallResult(
         step_index=1,
         skill="test",
@@ -199,8 +207,7 @@ def test_two_different_resources_overlap_in_time(rig) -> None:
     assert nav.intervals, "the navigation goal never ran"
     assert pick.intervals, "the pick goal never ran"
     assert _overlaps(nav.intervals + pick.intervals), (
-        "the two resources did not overlap: "
-        f"nav={nav.intervals} pick={pick.intervals}"
+        f"the two resources did not overlap: nav={nav.intervals} pick={pick.intervals}"
     )
 
 
@@ -228,9 +235,7 @@ def test_the_same_resource_is_exclusive(rig) -> None:
         thread.join(20.0)
 
     assert len(nav.intervals) == 2, f"both goals should have run: {nav.intervals}"
-    assert not _overlaps(nav.intervals), (
-        f"two commands on one resource overlapped: {nav.intervals}"
-    )
+    assert not _overlaps(nav.intervals), f"two commands on one resource overlapped: {nav.intervals}"
 
 
 def test_different_resources_are_not_exclusive(rig) -> None:
@@ -255,12 +260,8 @@ def test_different_resources_are_not_exclusive(rig) -> None:
     def call(resource_key: str, command_id: str, capability: str) -> None:
         backend.execute(_request(resource_key, command_id, capability))
 
-    first = threading.Thread(
-        target=call, args=("base", "cmd-a", "navigation.navigate_to_station")
-    )
-    second = threading.Thread(
-        target=call, args=("arm", "cmd-b", "manipulation.pick_and_place")
-    )
+    first = threading.Thread(target=call, args=("base", "cmd-a", "navigation.navigate_to_station"))
+    second = threading.Thread(target=call, args=("arm", "cmd-b", "manipulation.pick_and_place"))
     first.start()
     second.start()
     first.join(20.0)

@@ -445,10 +445,7 @@ def test_the_probe_looks_at_the_whole_queueing_discipline() -> None:
 
     def runner(command):
         seen["command"] = list(command)
-        return (
-            "qdisc prio 1: root refcnt 2\n"
-            "qdisc netem 30: parent 1:3 limit 1000 loss 30% 25%"
-        )
+        return "qdisc prio 1: root refcnt 2\nqdisc netem 30: parent 1:3 limit 1000 loss 30% 25%"
 
     assert probe_netem("lo", runner=runner) is True
     assert "root" not in seen["command"], "the whole tree has to be read"

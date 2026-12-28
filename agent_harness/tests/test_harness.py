@@ -59,10 +59,13 @@ class DeliverPlanTests(unittest.TestCase):
         self.calls = self.registry.validate_plan(self.plan)
 
     def test_two_steps(self) -> None:
-        self.assertEqual([(c.skill, c.action) for c in self.calls], [
-            ("perception", "verify_operator"),
-            ("mission-control", "deliver_tool"),
-        ])
+        self.assertEqual(
+            [(c.skill, c.action) for c in self.calls],
+            [
+                ("perception", "verify_operator"),
+                ("mission-control", "deliver_tool"),
+            ],
+        )
 
     def test_safety_defaults_normalized(self) -> None:
         verify_args = self.calls[0].args
@@ -127,7 +130,9 @@ class NormalizeArgsTests(unittest.TestCase):
 
     def test_deliver_tool_safety_toggle_off(self) -> None:
         out = normalize_args(
-            "mission-control", "deliver_tool", {},
+            "mission-control",
+            "deliver_tool",
+            {},
             self._plan({"requires_handover_confirmation": False}),
         )
         self.assertFalse(out["require_confirmation"])
@@ -139,14 +144,17 @@ class NormalizeArgsTests(unittest.TestCase):
 
     def test_verify_operator_face_auth_toggle(self) -> None:
         out = normalize_args(
-            "perception", "verify_operator", {},
+            "perception",
+            "verify_operator",
+            {},
             self._plan({"requires_face_auth": False}),
         )
         self.assertFalse(out["require_face_match"])
 
     def test_explicit_arg_overrides_default(self) -> None:
         out = normalize_args(
-            "mission-control", "deliver_tool",
+            "mission-control",
+            "deliver_tool",
             {"operator_id": "operator_999", "require_confirmation": False},
             self._plan(),
         )
@@ -155,8 +163,10 @@ class NormalizeArgsTests(unittest.TestCase):
 
     def test_system_stop_marks_emergency(self) -> None:
         out = normalize_args(
-            "manipulation", "publish_arm_control",
-            {"command": "system_stop"}, self._plan(),
+            "manipulation",
+            "publish_arm_control",
+            {"command": "system_stop"},
+            self._plan(),
         )
         self.assertTrue(out["emergency"])
         self.assertEqual(out["source"], "agent_harness")
@@ -188,9 +198,15 @@ class ValidationErrorTests(unittest.TestCase):
     def test_bad_command_enum(self) -> None:
         with self.assertRaises(PlanValidationError):
             self.registry.validate_plan(
-                self._plan([
-                    {"skill": "manipulation", "action": "publish_arm_control", "args": {"command": "explode"}}
-                ])
+                self._plan(
+                    [
+                        {
+                            "skill": "manipulation",
+                            "action": "publish_arm_control",
+                            "args": {"command": "explode"},
+                        }
+                    ]
+                )
             )
 
 

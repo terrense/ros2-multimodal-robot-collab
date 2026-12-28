@@ -1,22 +1,12 @@
-"""Adapters between contract v1 and the two existing execution paths.
-
-These are translations, not stores. The L1 environment and the ROS 2 nodes stay
-authoritative; a receipt produced here is evidence about one submission.
-
-Import rules: ``agent_env`` is imported lazily inside the functions so that
-``agent_harness.contracts`` remains importable without the training package on
-the path, and ROS 2 types are never imported at all — the ROS adapter works on
-plain integers and dicts.
-"""
+"""Wire and sensor receipt translations, independent of any simulation runtime."""
 
 from __future__ import annotations
 
 import time
 from typing import Any
 
-from .ids import new_command_id
 from .status import ExecutionStatus, FailureCode
-from .types import ActionRequest, ExecutionReceipt
+from .types import ExecutionReceipt
 
 # action_msgs/GoalStatus values, kept as plain ints on purpose.
 ROS_GOAL_STATUS: dict[int, ExecutionStatus] = {
@@ -42,39 +32,6 @@ _L1_ERROR_CODES: dict[str, FailureCode] = {
     "LOW_CONFIDENCE": FailureCode.PRECONDITION_REJECTED,
     "OPERATOR_ABSENT": FailureCode.PRECONDITION_REJECTED,
 }
-
-
-def request_from_agent_env(
-    action: Any,
-    *,
-    episode_id: str,
-    command_id: str | None = None,
-    requested_at: float | None = None,
-    frame_id: str | None = None,
-    units: dict[str, str] | None = None,
-    resource_key: str = "episode",
-    timeout_s: float | None = None,
-) -> ActionRequest:
-    """L1 ``agent_env.protocol.Action`` -> contract request."""
-    return ActionRequest(
-        episode_id=episode_id,
-        command_id=command_id or new_command_id(),
-        capability=f"{action.skill}.{action.action}",
-        arguments=dict(action.args),
-        requested_at=time.time() if requested_at is None else requested_at,
-        frame_id=frame_id,
-        units=units or {},
-        resource_key=resource_key,
-        timeout_s=timeout_s,
-    )
-
-
-def action_from_request(request: ActionRequest):
-    """Contract request -> L1 ``agent_env.protocol.Action`` (drops ids)."""
-    from agent_env.protocol import Action
-
-    skill, action = request.capability.split(".", 1)
-    return Action(skill=skill, action=action, args=dict(request.arguments))
 
 
 def receipt_from_step_result(

@@ -1,2 +1,0 @@
-"""Core mission orchestration package."""
-

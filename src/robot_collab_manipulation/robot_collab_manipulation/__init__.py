@@ -1,2 +1,0 @@
-"""Manipulation skill server package."""
-

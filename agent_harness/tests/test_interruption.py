@@ -1,4 +1,4 @@
-﻿"""The model can die while the robot is moving. (Phase 5, P5-R8)
+"""The model can die while the robot is moving. (Phase 5, P5-R8)
 
 The master plan names this case explicitly: "model interrupted while physical
 job runs". It was the last acceptance requirement in Phase 5 without a test,
@@ -200,7 +200,7 @@ def test_an_interruption_leaves_the_physical_work_alone(make_loop) -> None:
 
 
 def test_the_report_says_how_much_work_may_still_be_running(make_loop) -> None:
-    """"The model died" and "the model died and the arm is still moving" are
+    """ "The model died" and "the model died and the arm is still moving" are
     different findings.
 
     The interruption has to arrive while a command is in flight, which is the

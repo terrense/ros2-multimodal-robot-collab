@@ -5,6 +5,7 @@ benchmark/pairing/recovery_memory.py:54-82. No physical receipt, hidden
 outcome or cross-episode storage. The verified effect here is a *measured
 predicate* only. The count refers to transitions, not distinct episodes.
 """
+
 import copy
 import hashlib
 import json
@@ -17,8 +18,14 @@ def identity(obj):
 
 def lookup(bank, key, tools):
     matches = [v for v in bank if v["context"] == key and v["option"]["skill"] in tools]
-    return [dict(option=copy.deepcopy(v["option"]), observed_change=dict(v["effect"]),
-                 verified_transitions=v["count"]) for v in matches[-2:]]
+    return [
+        dict(
+            option=copy.deepcopy(v["option"]),
+            observed_change=dict(v["effect"]),
+            verified_transitions=v["count"],
+        )
+        for v in matches[-2:]
+    ]
 
 
 def learn(bank, event, action_sent, measured):
@@ -32,15 +39,21 @@ def learn(bank, event, action_sent, measured):
             continue
         if action != action_sent or action != trial["action"] or trial["after"] != measured:
             continue
-        changed = {k: measured[k] for k in trial["delta"]
-                   if measured[k] != event["context"]["observed"][k]}
+        changed = {
+            k: measured[k] for k in trial["delta"] if measured[k] != event["context"]["observed"][k]
+        }
         if not changed:
             continue
         fingerprint = identity([event["context"], action, changed])
         found = next((m for m in bank if m["id"] == fingerprint), None)
         if not found:
-            found = dict(id=fingerprint, context=copy.deepcopy(event["context"]),
-                         option=copy.deepcopy(action), effect=changed, count=0)
+            found = dict(
+                id=fingerprint,
+                context=copy.deepcopy(event["context"]),
+                option=copy.deepcopy(action),
+                effect=changed,
+                count=0,
+            )
             bank.append(found)
         found["count"] += 1
         return fingerprint

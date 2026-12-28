@@ -1,4 +1,5 @@
 """Bounded OSC skills. All progress checks use the public end-effector sensors."""
+
 from copy import deepcopy
 
 import numpy as np
@@ -19,10 +20,10 @@ def _millimetres(x):
 class Arm:
     # Finger-pad-scale tolerances, relative to the working surface. A low
     # requested centre is raised to leave clearance for the fingertips.
-    XY_TOL = .005
-    Z_TOL = .006
-    ROT_TOL = .06
-    MIN_GRASP_Z = .021
+    XY_TOL = 0.005
+    Z_TOL = 0.006
+    ROT_TOL = 0.06
+    MIN_GRASP_Z = 0.021
     STALL_STEPS = 6
 
     def __init__(self):
@@ -42,7 +43,7 @@ class Arm:
         actual = _millimetres(s["pos"])
         self._report.update(
             actual_mm=actual,
-            error_mm=[x - y for x, y in zip(self._report["target_mm"], actual)],
+            error_mm=[x - y for x, y in zip(self._report["target_mm"], actual, strict=True)],
             orientation_error_mrad=round(float(np.linalg.norm(self._orientation_error(s))) * 1000),
             opening_mm=round(float(s["opening"]) * 1000),
         )
@@ -79,7 +80,7 @@ class Arm:
     @staticmethod
     def _travel_steps(start, end):
         # Conservative lower estimate for a planning hint, never a guarantee.
-        return 2 + int(np.ceil(np.max(np.abs(np.subtract(start, end))) / .020))
+        return 2 + int(np.ceil(np.max(np.abs(np.subtract(start, end))) / 0.020))
 
     def target(self, s, xyz, limit=36, *, stage="move", reserve=0, grip=None):
         goal = np.asarray(xyz, dtype=float)
@@ -91,15 +92,18 @@ class Arm:
             dp = goal - s["pos"]
             dr = self._orientation_error(s)
             angle = float(np.linalg.norm(dr))
-            near = (np.linalg.norm(dp[:2]) <= self.XY_TOL and
-                    abs(dp[2]) <= self.Z_TOL and angle <= self.ROT_TOL)
+            near = (
+                np.linalg.norm(dp[:2]) <= self.XY_TOL
+                and abs(dp[2]) <= self.Z_TOL
+                and angle <= self.ROT_TOL
+            )
             stable = stable + 1 if near else 0
             if stable >= 2:
                 return s
             # Account for a turn in place as progress. A stationary or oscillating
             # pose outside tolerance cannot be converted into a completed phase.
-            distance = float(np.linalg.norm(dp)) + .05 * angle
-            if distance < best - .001:
+            distance = float(np.linalg.norm(dp)) + 0.05 * angle
+            if distance < best - 0.001:
                 best, stale = distance, 0
             else:
                 stale += 1
@@ -108,15 +112,18 @@ class Arm:
             if n == limit:
                 raise _Stop("timeout")
             self._require(1 + reserve)
-            cmd = np.r_[np.clip(dp * 36, -1, 1), np.clip(dr * 3, -.6, .6),
-                        self.grip if grip is None else grip]
+            cmd = np.r_[
+                np.clip(dp * 36, -1, 1),
+                np.clip(dr * 3, -0.6, 0.6),
+                self.grip if grip is None else grip,
+            ]
             s = yield from self._send(cmd)
 
     def keep(self, s, n, *, grip=None):
         self._require(n)
         command = self.grip if grip is None else grip
         for _ in range(n):
-            s = yield from self._send(np.array([0., 0., 0., 0., 0., 0., command]))
+            s = yield from self._send(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, command]))
         return s
 
     def _jaw(self, s, close, n, goal=None):
@@ -155,14 +162,14 @@ class Arm:
         grasp = name == "grasp"
         x, y, z = locate(a["u"], a["v"], a["height"])
         goal = np.array([x, y, max(self.MIN_GRASP_Z, z) if grasp else z + a["clearance"] / 1000])
-        travel = max(.216, z + .09, goal[2], start[2])
+        travel = max(0.216, z + 0.09, goal[2], start[2])
         hover = np.array([x, y, travel])
-        raised = np.array([*start[:2], travel]) if start[2] < travel - .02 else start
-        lift_z = max(.225, z + .13)
+        raised = np.array([*start[:2], travel]) if start[2] < travel - 0.02 else start
+        lift_z = max(0.225, z + 0.13)
         opening_steps = 14
         closing_steps = 13
         reserve = (closing_steps + self._travel_steps(goal[2], lift_z)) if grasp else opening_steps
-        estimate = (self._travel_steps(raised, hover) + self._travel_steps(hover, goal) + reserve)
+        estimate = self._travel_steps(raised, hover) + self._travel_steps(hover, goal) + reserve
         if raised is not start:
             estimate += self._travel_steps(start, raised)
         self._report["estimated_steps"] = estimate
@@ -179,11 +186,13 @@ class Arm:
             s = yield from self.target(s, raised, stage="raise", reserve=reserve, grip=transit_grip)
         # A long horizontal move can exceed 36 steps, even with a clear path.
         transit_limit = max(36, self._travel_steps(raised, hover) * 2 + 8)
-        s = yield from self.target(s, hover, limit=transit_limit, stage="transit",
-                                   reserve=reserve, grip=transit_grip)
+        s = yield from self.target(
+            s, hover, limit=transit_limit, stage="transit", reserve=reserve, grip=transit_grip
+        )
         if grasp:
             if s.get("images"):
                 from .rgb import refine
+
                 x, y, z = refine(s, (x, y, z))
                 goal = np.array([x, y, max(self.MIN_GRASP_Z, z)])
             if self._report["opening_mm"] < 70:
@@ -212,8 +221,9 @@ class Arm:
         if remaining is not None and (type(remaining) is not int or remaining < 1):
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
-        self._report = dict(skill=action["skill"], status="running", steps=0,
-                            estimated_steps=0, grip_changed=False)
+        self._report = dict(
+            skill=action["skill"], status="running", steps=0, estimated_steps=0, grip_changed=False
+        )
         self._stage(s, "guard", s["pos"])
         try:
             yield from self._plan(s, action["skill"], action["args"])

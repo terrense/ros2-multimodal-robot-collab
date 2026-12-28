@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 
 import rclpy
-
 from robot_collab_interfaces.srv import QuerySystemState
 
 

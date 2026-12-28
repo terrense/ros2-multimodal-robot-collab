@@ -1,13 +1,15 @@
 """Offline tests with synthetic public prefixes only. No environment or model."""
+
 import copy
 import hashlib
 import json
-from pathlib import Path
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from agent_harness.manipulation import bank, recovery, rig
 from training import counterfactual as clone_verifier
+
 
 def setUpModule():
     rig.configure("floor")
@@ -21,11 +23,28 @@ WAIT = dict(skill="wait", args={"steps": 8})
 
 
 def obs(seq, xyz=(-140, 80, 245), gap=77, carried=False, pixels=0, width=42, remaining=280):
-    box = dict(u=500, v=500, z_hint_mm=50, xyz_mm=[-66, 0, 50], width_mm=width,
-               kind="compact", width_px=36, height_px=36)
-    return dict(seq=seq, data=dict(xyz_mm=list(xyz), opening_mm=gap, remaining=remaining,
-                                  instruction="test", regions=[box], hand_pixels=pixels,
-                                  carried=carried))
+    box = dict(
+        u=500,
+        v=500,
+        z_hint_mm=50,
+        xyz_mm=[-66, 0, 50],
+        width_mm=width,
+        kind="compact",
+        width_px=36,
+        height_px=36,
+    )
+    return dict(
+        seq=seq,
+        data=dict(
+            xyz_mm=list(xyz),
+            opening_mm=gap,
+            remaining=remaining,
+            instruction="test",
+            regions=[box],
+            hand_pixels=pixels,
+            carried=carried,
+        ),
+    )
 
 
 def turn(view, action=None, alternatives=None):
@@ -40,6 +59,7 @@ def confirmed(seq=2):
 def strict(value):
     def bad(_):
         raise AssertionError("noninteger JSON number")
+
     return json.loads(json.dumps(value, allow_nan=False), parse_float=bad, parse_constant=bad)
 
 
@@ -88,12 +108,19 @@ class TestMatchedClone(unittest.TestCase):
         fake = obs(0)
         fake["data"].update(ground_truth=12, success=True, variant="secret")
         fake["data"]["regions"][0].update(target=True, owner="private")
-        self.assertEqual(recovery.compare([], obs(0), [grasp()]),
-                         recovery.compare([], fake, [grasp()]))
+        self.assertEqual(
+            recovery.compare([], obs(0), [grasp()]), recovery.compare([], fake, [grasp()])
+        )
 
     def test_invalid_candidates_and_prefix(self):
-        for options in ([], [WAIT, WAIT], [grasp(yaw=91)], [grasp(u=1000)],
-                        [grasp(height=50.5)], [grasp(height=True)]):
+        for options in (
+            [],
+            [WAIT, WAIT],
+            [grasp(yaw=91)],
+            [grasp(u=1000)],
+            [grasp(height=50.5)],
+            [grasp(height=True)],
+        ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 recovery.compare([], obs(0), options)
         with self.assertRaises(ValueError):
@@ -155,9 +182,14 @@ class TestObservationModel(unittest.TestCase):
         self.assertEqual(report["accepted"], [1])
         self.assertFalse(report["suspect"])
         self.assertEqual(report, strict(report))
-        for changes in (dict(opening_mm=1), dict(opening_mm=77), dict(carried=False),
-                        dict(hand_pixels=0), dict(xyz_mm=[-140, 80, 245]),
-                        dict(xyz_mm=[-66, 0, 65])):
+        for changes in (
+            dict(opening_mm=1),
+            dict(opening_mm=77),
+            dict(carried=False),
+            dict(hand_pixels=0),
+            dict(xyz_mm=[-140, 80, 245]),
+            dict(xyz_mm=[-66, 0, 65]),
+        ):
             altered = confirmed()
             altered["data"].update(changes)
             self.assertEqual(recovery.prepare(prefix, altered)["accepted"], [])
@@ -170,8 +202,10 @@ class TestObservationModel(unittest.TestCase):
         history = [turn(obs(0)), turn(obs(1)), turn(confirmed())]
         now = obs(3)
         report = recovery.prepare(history, now)
-        self.assertEqual(report["recalled"], [
-            dict(option=grasp(), observed_change={"held": True}, verified_transitions=1)])
+        self.assertEqual(
+            report["recalled"],
+            [dict(option=grasp(), observed_change={"held": True}, verified_transitions=1)],
+        )
         self.assertEqual(recovery.compare(history, now, [grasp(), WAIT])["recalled"], 1)
         self.assertEqual(recovery.prepare(history, obs(3, gap=2))["recalled"], [])
         self.assertEqual(recovery.prepare(history, obs(3, width=99))["recalled"], [])
@@ -188,8 +222,12 @@ class TestObservationModel(unittest.TestCase):
         self.assertEqual(report["accepted"], [1])
         self.assertEqual(report["evidence"][-1]["moved_mm"], 0)
         self.assertEqual(report["evidence"][-1]["stroke"]["lift_mm"], 174)
-        for low, lift in (([-20, 0, 51], 174), ([-66, 0, 51], 80), ([-66, 0, 198], 27),
-                          ([-66, 0, 100], 125)):
+        for low, lift in (
+            ([-20, 0, 51], 174),
+            ([-66, 0, 51], 80),
+            ([-66, 0, 198], 27),
+            ([-66, 0, 100], 125),
+        ):
             with self.subTest(low=low, lift=lift):
                 end["data"]["stroke"] = dict(low_xyz_mm=low, lift_mm=lift)
                 self.assertFalse(recovery.export_bank(prefix, end))
@@ -213,8 +251,9 @@ class TestObservationModel(unittest.TestCase):
         self.assertFalse(recovery.prepare(near, obs(3, width=81))["recalled"])
 
     def test_store_refuses_unverified_or_no_gain(self):
-        candidate = dict(action=grasp(), after={"held": True}, verified_clone=True,
-                         gain=True, delta=["held"])
+        candidate = dict(
+            action=grasp(), after={"held": True}, verified_clone=True, gain=True, delta=["held"]
+        )
         event = dict(context={"observed": {"held": False}}, options=[grasp()], trials=[candidate])
         store = []
         for wrong in (dict(gain=False), dict(verified_clone=False), dict(delta=[])):

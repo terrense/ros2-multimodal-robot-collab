@@ -1,58 +1,27 @@
-# ROS2 build outputs
-build/
-install/
-log/
-
-# Python
-__pycache__/
+.env
+.env.*
+.venv/
 *.py[cod]
 *.egg-info/
-.venv/
+*.db
+*.sqlite*
+*.gguf
+*.onnx
+*.partial
+*.log
+*.xml
+*.key
+*.pem
+__pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-
-# Gazebo model path built by scripts/setup_gazebo_models.sh
-gazebo_models/
-
-# Large official robot descriptions (scripts/fetch_robot_descriptions.sh)
-third_party/robot_descriptions/
-
-# IDE / OS
-.vscode/
 .idea/
-.DS_Store
-Thumbs.db
-
-# Local runtime artifacts
-bags/
-maps/
-models/*
-!models/.gitignore
-!models/README.md
-captures/
-*.db3
-*.mcap
-WORKLOG.md
-
-# Training run artifacts (checkpoints, rollouts, eval reports)
-/runs/
-/checkpoints/
-wandb/
-
-# Local secrets and generated agent artifacts
-.env
-.env.*
-!.env.example
-agent_harness/generated/
+.vscode/
+models/
+weights/
+build/
+install/
+runs/
 agent_harness/traces/
-
-# Generated trajectory data (reproducible via agent_env/scripts/collect_trajectories.py).
-# Anchored to the repo root so it does not swallow the training/data package.
-/data/
-
-# The frozen benchmark under benchmarks/ IS tracked: results are only comparable
-# across checkpoints if every run scores the same 400 episodes.
-
-# Local debug captures (camera snapshots etc.) - keep on disk, never commit
-camera_*.png
+agent_harness/generated/

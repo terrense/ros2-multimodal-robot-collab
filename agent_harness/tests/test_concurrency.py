@@ -252,8 +252,7 @@ def test_the_backend_keeps_one_resource_exclusive() -> None:
         )
 
     threads = [
-        threading.Thread(target=backend.execute, args=(request(i),), daemon=True)
-        for i in range(3)
+        threading.Thread(target=backend.execute, args=(request(i),), daemon=True) for i in range(3)
     ]
     for thread in threads:
         thread.start()

@@ -1,2 +1,0 @@
-"""Agent skill gateway package."""
-

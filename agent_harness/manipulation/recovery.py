@@ -5,15 +5,18 @@ a common input, not correct dynamics. No access to the robot, evaluator,
 model, prior episodes or simulator. All exported values are JSON integers,
 booleans, strings, arrays, objects or null.
 """
+
 from copy import deepcopy
 from math import cos, dist, radians, sin, sqrt
 
 from training import counterfactual as clone_verifier
+
 from . import bank, rig
 from .protocol import BOUNDS
 
+
 def _target(args):
-    return rig.locate_mm(args["u"],args["v"],args["height"])
+    return rig.locate_mm(args["u"], args["v"], args["height"])
 
 
 def _check(valid):
@@ -30,16 +33,35 @@ def _frame(frame, seq):
     _check(type(frame["seq"]) is int and frame["seq"] == seq)
     src = frame["data"]
     d = {k: src[k] for k in ("instruction", "opening_mm", "remaining", "hand_pixels", "carried")}
-    _check(type(d["instruction"]) is str and type(d["carried"]) is bool
-           and all(type(d[k]) is int for k in ("opening_mm", "remaining", "hand_pixels"))
-           and 0 <= d["hand_pixels"] <= 1000 and min(d["opening_mm"], d["remaining"]) >= 0)
+    _check(
+        type(d["instruction"]) is str
+        and type(d["carried"]) is bool
+        and all(type(d[k]) is int for k in ("opening_mm", "remaining", "hand_pixels"))
+        and 0 <= d["hand_pixels"] <= 1000
+        and min(d["opening_mm"], d["remaining"]) >= 0
+    )
     d.update(xyz_mm=_vec(src["xyz_mm"]), seq=seq, regions=[])
+    if "identity" in src:
+        status = src["identity"]["status"]
+        _check(status in {"supported", "uncertain", "mismatch"})
+        d["identity"] = status
     receipt = src.get("execution")
     if receipt is not None:
-        _check(isinstance(receipt, dict) and receipt.get("status") in
-               {"reached","blocked","timeout","empty_closure","close_unconfirmed",
-                "open_unconfirmed","insufficient_budget","out_of_bounds"})
-        d["motion_status"]=receipt["status"]
+        _check(
+            isinstance(receipt, dict)
+            and receipt.get("status")
+            in {
+                "reached",
+                "blocked",
+                "timeout",
+                "empty_closure",
+                "close_unconfirmed",
+                "open_unconfirmed",
+                "insufficient_budget",
+                "out_of_bounds",
+            }
+        )
+        d["motion_status"] = receipt["status"]
     stroke = src.get("stroke")
     if stroke is not None:
         _check(type(stroke) is dict and type(stroke["lift_mm"]) is int)
@@ -58,8 +80,14 @@ def _frame(frame, seq):
 def _options(actions):
     _check(type(actions) is list and 1 <= len(actions) <= 3)
     for i, a in enumerate(actions):
-        _check(type(a) is dict and set(a) == {"skill", "args"} and type(a["skill"]) is str
-               and a["skill"] in BOUNDS and type(a["args"]) is dict and a not in actions[:i])
+        _check(
+            type(a) is dict
+            and set(a) == {"skill", "args"}
+            and type(a["skill"]) is str
+            and a["skill"] in BOUNDS
+            and type(a["args"]) is dict
+            and a not in actions[:i]
+        )
         bounds = BOUNDS[a["skill"]]
         _check(a["args"].keys() == bounds.keys())
         for k, (lo, hi) in bounds.items():
@@ -89,10 +117,14 @@ def _evidence(before, action, after):
             # would reject a clear down-and-up stroke. Check both measurements.
             low = stroke["low_xyz_mm"]
             lift = stroke["lift_mm"]
-            motion = (lift >= 40 and abs((p[2] - low[2]) - lift) <= 1
-                      and dist(goal[:2], low[:2]) <= 32 and abs(goal[2] - low[2]) <= 30)
+            motion = (
+                lift >= 40
+                and abs((p[2] - low[2]) - lift) <= 1
+                and dist(goal[:2], low[:2]) <= 32
+                and abs(goal[2] - low[2]) <= 30
+            )
         else:
-            motion = (shift >= 8 and dist(goal[:2], p[:2]) <= 32 and p[2] - goal[2] >= 40)
+            motion = shift >= 8 and dist(goal[:2], p[:2]) <= 32 and p[2] - goal[2] >= 40
         if gap >= 70:
             suspect = "open_after_attempt"
         elif gap <= 5:
@@ -110,12 +142,24 @@ def _evidence(before, action, after):
     elif skill == "move" and max(map(abs, args.values())) >= 15 and shift < 4:
         suspect = "no_motion"
     # Failed approach, interruption and unverified closure cannot certify a lift.
+    if skill == "grasp" and after.get("identity") == "mismatch":
+        suspect, supported = "appearance_mismatch", False
+    elif supported and after.get("identity") == "uncertain":
+        suspect, supported = "inconclusive_identity", False
     status = after.get("motion_status")
     if status and status != "reached":
         suspect, supported = status, False
-    return dict(seq=before["seq"], action=action, opening_mm=gap, moved_mm=shift,
-                carried=after["carried"], hand_pixels=after["hand_pixels"],
-                stroke=stroke, suspect=suspect, hold_supported=supported)
+    return dict(
+        seq=before["seq"],
+        action=action,
+        opening_mm=gap,
+        moved_mm=shift,
+        carried=after["carried"],
+        hand_pixels=after["hand_pixels"],
+        stroke=stroke,
+        suspect=suspect,
+        hold_supported=supported,
+    )
 
 
 def _region(d, args):
@@ -145,14 +189,25 @@ def _context(d, failure):
         # A hand that stayed open gives no evidence against the approach angle.
         if failure["suspect"] != "open_after_attempt":
             yaw = args["yaw"]
-    invariant = dict(symptom=failure["suspect"], prior_skill=prior["skill"],
-                     expected_effect="visually_supported_hold")
-    embodiment = dict(profile="panda-parallel-77mm-rgb-v1", anchor_mm=target,
-                      yaw_deg=yaw, region_kind=box["kind"] if box else None,
-                      region_width_mm=box["width_mm"] if box else None,
-                      region_height_mm=box["z_hint_mm"] if box else None)
-    return dict(schema="public-hold-v2", invariant=invariant, embodiment=embodiment,
-                observed={"held": _held(d)})
+    invariant = dict(
+        symptom=failure["suspect"],
+        prior_skill=prior["skill"],
+        expected_effect="visually_supported_hold",
+    )
+    embodiment = dict(
+        profile="panda-parallel-77mm-rgb-v1",
+        anchor_mm=target,
+        yaw_deg=yaw,
+        region_kind=box["kind"] if box else None,
+        region_width_mm=box["width_mm"] if box else None,
+        region_height_mm=box["z_hint_mm"] if box else None,
+    )
+    return dict(
+        schema="public-hold-v2",
+        invariant=invariant,
+        embodiment=embodiment,
+        observed={"held": _held(d)},
+    )
 
 
 def _compatible(saved, current):
@@ -195,8 +250,11 @@ def _repeat_empty(args, failures):
             continue
         old = item["action"]["args"]
         angle = abs(args["yaw"] - old["yaw"])
-        if (min(angle, 180 - angle) <= 10 and abs(args["height"] - old["height"]) <= 10
-                and dist([args["u"], args["v"]], [old["u"], old["v"]]) <= 18):
+        if (
+            min(angle, 180 - angle) <= 10
+            and abs(args["height"] - old["height"]) <= 10
+            and dist([args["u"], args["v"]], [old["u"], old["v"]]) <= 18
+        ):
             count += 1
     return count
 
@@ -229,7 +287,7 @@ def _fit(d, args, target, failures):
     # Elliptical projected footprint. A foreshortened or merged box is uncertain.
     if box["kind"] == "round_top":
         ratio = 1
-    ratio = max(.45, min(2.2, ratio))
+    ratio = max(0.45, min(2.2, ratio))
     angle = radians(args["yaw"])
     span = round(width * sqrt(cos(angle) ** 2 + (ratio * sin(angle)) ** 2))
     center = box["xyz_mm"]
@@ -238,13 +296,14 @@ def _fit(d, args, target, failures):
     lateral = round(abs(dy * cos(angle) - dx * sin(angle)))
     dz = abs(args["height"] - box["z_hint_mm"])
     repeats = _repeat_empty(args, failures)
-    fields = dict(span_mm=span, offset_mm=miss, height_error_mm=dz,
-                  empty_repeats=repeats, overlaps=count)
+    fields = dict(
+        span_mm=span, offset_mm=miss, height_error_mm=dz, empty_repeats=repeats, overlaps=count
+    )
     if repeats:
         return -min(4, 1 + repeats), "近似位置、高度和角度曾空闭，重复结果不确定", fields
     if count > 1:
         return 0, "候选轮廓重叠，接触对象不确定", fields
-    if span > 77 and span * .30 <= lateral <= span * .52 and dz <= 20:
+    if span > 77 and span * 0.30 <= lateral <= span * 0.52 and dz <= 20:
         return 0, "靠近宽轮廓的边缘，壁厚和接触不可见", fields
     if span > 77 or span + 2 * lateral > 82:
         return -2, "估计夹持跨度或横向偏差超过开度余量", fields
@@ -283,19 +342,26 @@ class _World:
             else:
                 target[2] = max(21, target[2])
         elif skill == "move":
-            target = [x + args[k] for x, k in zip(target, "xyz")]
+            target = [x + args[k] for x, k in zip(target, "xyz", strict=True)]
         duration = _duration(d, action, target)
         self.advance(min(duration, d["remaining"]))
-        details = dict(duration_steps=duration, target_mm=target,
-                       delta_mm=[x-y for x,y in zip(target,d["xyz_mm"],strict=True)])
-        if any(f["action"]==action and f["suspect"] in
-               {"blocked","timeout","out_of_bounds","no_motion","insufficient_budget"}
-               for f in self.failures[-2:]):
-            return -4,"最近同一指令已受阻，请重新观测或换方向",details
+        details = dict(
+            duration_steps=duration,
+            target_mm=target,
+            delta_mm=[x - y for x, y in zip(target, d["xyz_mm"], strict=True)],
+        )
+        if any(
+            f["action"] == action
+            and f["suspect"]
+            in {"blocked", "timeout", "out_of_bounds", "no_motion", "insufficient_budget"}
+            for f in self.failures[-2:]
+        ):
+            return -4, "最近同一指令已受阻，请重新观测或换方向", details
         if duration > d["remaining"]:
             return -3, "估计执行时间超过剩余步数，末态未知", details
         if skill in ("move", "grasp", "release") and not all(
-                lo <= n <= hi for n, (lo, hi) in zip(target, rig.LIMITS)):
+            lo <= n <= hi for n, (lo, hi) in zip(target, rig.LIMITS, strict=True)
+        ):
             return -3, "超出可达范围，控制器将拒绝执行", details
         if skill == "grasp":
             score, note, fit = _fit(d, args, target, self.failures)
@@ -304,10 +370,10 @@ class _World:
                 self.held = True  # Hypothesis only. Must pass _evidence after execution.
             return score, note, details
         if skill in ("release", "open"):
-            if skill=="release" and d["opening_mm"]>=70:
-                return -3,"夹爪接近全开，缺少运输物体的依据",details
-            if skill=="release" and d["opening_mm"]<=5 and not self.held:
-                return -3,"夹爪接近空闭，运输前需要核实持物",details
+            if skill == "release" and d["opening_mm"] >= 70:
+                return -3, "夹爪接近全开，缺少运输物体的依据", details
+            if skill == "release" and d["opening_mm"] <= 5 and not self.held:
+                return -3, "夹爪接近空闭，运输前需要核实持物", details
             was_held = self.held
             self.held = False
             return 0, ("预计解除夹持，落点待核验" if was_held else "未见可靠持物信号"), details
@@ -330,15 +396,24 @@ def _trials(data, failures, options):
         clone_verifier.verify_clone(original, idle)
         score, note, details = active.apply(action)
         idle.advance(active.elapsed)
-        if (idle.elapsed != active.elapsed or
-                clone_verifier.state_hash(original) != fingerprint):
+        if idle.elapsed != active.elapsed or clone_verifier.state_hash(original) != fingerprint:
             raise clone_verifier.UnmatchedClone("changed input or unequal horizon")
         after = dict(held=active.held)
         delta = ["held"] if active.held != idle.held else []
         gain = score > 0 and active.held and not idle.held
-        trials.append(dict(action=action, score=score, outcome=note, **details,
-                           compared_steps=active.elapsed, verified_clone=True, gain=gain,
-                           delta=delta, after=after))
+        trials.append(
+            dict(
+                action=action,
+                score=score,
+                outcome=note,
+                **details,
+                compared_steps=active.elapsed,
+                verified_clone=True,
+                gain=gain,
+                delta=delta,
+                after=after,
+            )
+        )
     return fingerprint, trials
 
 
@@ -354,8 +429,7 @@ def _local_retry(before, current, previous, retry):
     b, nb = _region(current, new)
     if not a or not b or na != 1 or nb != 1 or a["kind"] != b["kind"]:
         return False
-    return (abs(a["width_mm"] - b["width_mm"]) <= 14
-            and dist(a["xyz_mm"][:2], b["xyz_mm"][:2]) <= 35)
+    return abs(a["width_mm"] - b["width_mm"]) <= 14 and dist(a["xyz_mm"][:2], b["xyz_mm"][:2]) <= 35
 
 
 def _replay(history, frame):
@@ -364,7 +438,7 @@ def _replay(history, frame):
     observations = [_frame(h["frame"], i) for i, h in enumerate(history)]
     observations.append(_frame(frame, len(history)))
     for i, row in enumerate(history):
-        old, new = observations[i:i + 2]
+        old, new = observations[i : i + 2]
         options = _options(row["options"])
         action = _options([row["action"]])[0]
         _check(action in options)
@@ -385,8 +459,14 @@ def _replay(history, frame):
     suspect = bool(evidence and evidence[-1]["suspect"])
     key = _context(current, evidence[-1] if suspect else None)
     recalled = _recall(records, key)
-    report = dict(suspect=suspect, evidence=evidence[-2:], failures=failures[-4:],
-                  recalled=recalled, bank_size=len(records), accepted=accepted)
+    report = dict(
+        suspect=suspect,
+        evidence=evidence[-2:],
+        failures=failures[-4:],
+        recalled=recalled,
+        bank_size=len(records),
+        accepted=accepted,
+    )
     return current, failures, report, records
 
 
@@ -407,7 +487,10 @@ def compare(history, frame, options):
     """
     current, failures, report, _ = _replay(history, frame)
     state_hash, trials = _trials(current, failures, _options(options))
-    branches = [{k: v for k, v in t.items() if k not in ("gain", "delta", "after")}
-                for t in trials]
-    return dict(branches=branches, recalled=len(report["recalled"]), state_hash=state_hash,
-                baseline="等时保持，得分基准为零。仅校验观测模型副本，不代表真实执行。")
+    branches = [{k: v for k, v in t.items() if k not in ("gain", "delta", "after")} for t in trials]
+    return dict(
+        branches=branches,
+        recalled=len(report["recalled"]),
+        state_hash=state_hash,
+        baseline="等时保持，得分基准为零。仅校验观测模型副本，不代表真实执行。",
+    )

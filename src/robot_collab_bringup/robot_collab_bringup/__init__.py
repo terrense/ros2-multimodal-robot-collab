@@ -1,2 +1,0 @@
-"""Launch and configuration package."""
-

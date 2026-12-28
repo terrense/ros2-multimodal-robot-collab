@@ -51,3 +51,22 @@ python -m pytest agent_harness/tests/test_rig.py agent_harness/tests/test_sensor
   proposals must come from the model. Both remain selectable even if one has a
   negative geometric score. This is a different interface from free integer
   arguments and must be reported separately.
+
+## Grounded vision interface
+
+Use an instance of grounding.Observer per episode. Pass a local semantic.Semantic
+to enable text scoring. Use None to keep RGB geometry alone. The selected
+region must be resolved against the frame where the action was issued.
+remember stores only the chosen public patch and measured sensors. enrich
+compares the current patch with that saved evidence. Releasing clears the
+reference. A positive appearance comparison is evidence of continuity, not a
+semantic ground-truth check. The policy can still carry the wrong object.
+
+The shared grasp generator enumerates at most three single-step candidates.
+Angles are in degrees, contact heights are in mm. The stereo estimate is
+conditional on texture and camera overlap. Read stereo_confidence as a
+diagnostic quality indicator, not a calibrated probability.
+
+To obtain candidate scores offline after installing optional weights use
+python -m agent_harness.scripts.get_clip D:/RUA/models/vision. Model files
+are external to this repository. See docs/COMPARISON.md for limitations.
