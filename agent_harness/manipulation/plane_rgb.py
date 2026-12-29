@@ -63,6 +63,56 @@ def _rectangle(contour, origin, rays, plane_z):
     )
 
 
+def _circular_arc(contour, origin, rays, plane_z):
+    """Fit a disk only when one continuous circular rim spans about half a turn.
+
+    Equal angular sampling is meaningful here only for a perpendicular
+    rectified camera with square pixels. Other rigs keep the rectangle path.
+    """
+    if not np.allclose(rays[2, :2], 0, atol=1e-10):
+        return None
+    basis = rays[:2, :2]
+    scale = np.linalg.norm(basis[:, 0])
+    if not np.allclose(basis.T @ basis / scale**2, np.eye(2), atol=1e-5):
+        return None
+    (u, v), radius = cv2.minEnclosingCircle(contour)
+    if radius < 10:
+        return None
+    points = contour.reshape(-1, 2).astype(float)
+    center = np.array([u, v])
+    # Iterate only over the outer rim. Ignore the occluder's interior edge.
+    for _ in range(3):
+        delta = points - center
+        residual = np.linalg.norm(delta, axis=1) - radius
+        rim = delta[np.abs(residual) <= 1.4]
+        if len(rim) < 2.4 * radius:
+            return None
+        matrix = np.column_stack((2 * rim, np.ones(len(rim))))
+        x, y, r2 = np.linalg.lstsq(matrix, (rim**2).sum(axis=1), rcond=None)[0]
+        if r2 <= 0:
+            return None
+        center += [x, y]
+        radius = math.sqrt(r2 + x * x + y * y)
+    delta = points - center
+    residual = np.linalg.norm(delta, axis=1) - radius
+    support = np.abs(residual) <= 1.0
+    if radius < 10 or residual.max() > 1.5 or support.sum() < 2.4 * radius:
+        return None
+    angles = np.arctan2(delta[support, 1], delta[support, 0])
+    bins = np.zeros(36, dtype=bool)
+    bins[np.floor(angles * 18 / np.pi).astype(int) % 36] = True
+    run = best = 0
+    for present in np.tile(bins, 2):
+        run = run + 1 if present else 0
+        best = max(best, run)
+    if best < 18 or np.sqrt(np.mean(residual[support] ** 2)) > 0.55:
+        return None
+    direction = rays @ np.r_[center, 1.0]
+    distance = (plane_z - origin[2]) / direction[2]
+    diameter = (2 * radius + 1) * scale * distance
+    return (origin + distance * direction).tolist(), float(diameter), min(best, 36) * 10
+
+
 def measure_color(
     rgb,
     K,
@@ -74,11 +124,14 @@ def measure_color(
     min_pixels=24,
     outline=False,
     require_yaw=True,
+    allow_circular_arc=False,
 ):
     """Measure a unique chromatic patch or closed border. Raise ValueError on ambiguity.
 
     target_rgb is an 8-bit RGB triple. yaw_rad is the major-axis angle in
     world XY, modulo pi. Set require_yaw=False to allow a square with null yaw.
+    allow_circular_arc accepts a supported disk with null yaw even if an
+    ordinary near-square region would require yaw. Only for solid masks.
     confidence is a heuristic contrast/shape/support score in [0,1], unrelated
     to probability of a successful grasp or to unobserved surface height.
     """
@@ -125,7 +178,11 @@ def measure_color(
         if min(x, y) == 0 or x + w == rgb.shape[1] or y + h == rgb.shape[0]:
             raise ValueError("color region clipped by image boundary")
         contours, tree = cv2.findContours(
-            (labels == index).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+            (labels == index).astype(np.uint8),
+            cv2.RETR_CCOMP,
+            cv2.CHAIN_APPROX_NONE
+            if allow_circular_arc and not outline
+            else cv2.CHAIN_APPROX_SIMPLE,
         )
         outer = [i for i, record in enumerate(tree[0]) if record[3] == -1]
         if len(outer) != 1:
@@ -155,7 +212,17 @@ def measure_color(
         raise ValueError("ambiguous color regions")
     contour, shape, pixels, hue_error = candidates[0]
     center, length, width, yaw = _rectangle(contour, origin, rays, plane_z_m)
-    if length / width < 1.10:
+    arc = (
+        _circular_arc(contour, origin, rays, plane_z_m)
+        if allow_circular_arc and not outline
+        else None
+    )
+    if arc is not None:
+        center, diameter, arc_deg = arc
+        length = width = diameter
+        yaw = None
+        shape = min(shape, arc_deg / 360.0)
+    elif length / width < 1.10:
         if require_yaw:
             raise ValueError("ambiguous major axis")
         yaw = None
@@ -171,4 +238,5 @@ def measure_color(
         pixels=pixels,
         confidence=float(confidence),
         hue_error_deg=hue_error,
+        **({"arc_support_deg": arc_deg} if arc is not None else {}),
     )
