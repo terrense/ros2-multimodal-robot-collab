@@ -195,3 +195,25 @@ def test_occlusion_preserves_a_single_alternative_with_no_forced_pick():
     state["regions"][0].pop("prior_region")
     state["matches"]["subject"]["margin_milli"] = 31
     assert grounding.visual_option(req, menu) == "grasp_8"
+
+
+def test_pixel_match_does_not_prove_workplane_correspondence():
+    from agent_harness.manipulation import recovery
+
+    req = _request()
+    d = req["view"]["data"]
+    a = grounding.actions(req)["grasp_8"]["args"]
+    xyz = rig.locate_mm(a["u"], a["v"], a["height"])
+    r = d["regions"][0]
+    r.update(xyz_mm=xyz, width_px=40, height_px=30)
+    assert recovery._region(d, a) == (r, 1)
+    assert recovery._fit(d, a, xyz, [])[0] > 0
+    # A different depth hypothesis at the same pixel cannot establish
+    # either a successful grasp or an impossible one.
+    other = dict(r, u=r["u"] + 1)
+    r["xyz_mm"] = [xyz[0] + 90, xyz[1], xyz[2]]
+    assert recovery._region(d, a) == (None, 1)
+    assert recovery._fit(d, a, xyz, [])[0] == 0
+    d["regions"].append(other)
+    assert recovery._region(d, a) == (None, 2)
+    assert recovery._fit(d, a, xyz, [])[0] == 0

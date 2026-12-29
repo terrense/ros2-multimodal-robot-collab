@@ -177,7 +177,19 @@ def _region(d, args):
         half_h = max(12, r.get("height_px", 46) * 500 // 768)
         if du <= half_w + 10 and dv <= half_h + 10:
             choices.append((du * du + dv * dv, r))
-    return (min(choices, key=lambda item: item[0])[1] if choices else None), len(choices)
+    if not choices:
+        return None, 0
+    nearest = min(choices, key=lambda item: item[0])[1]
+    w, h = nearest.get("width_px", 0), nearest.get("height_px", 0)
+    if min(w, h, nearest["width_mm"]) > 0:
+        # A pixel overlap can join two objects at different depths. Use a
+        # whole apparent diagonal as a generous consistency check, not a
+        # metric depth claim. Abstain on contradiction. Do not promote a
+        # runner-up or turn an ambiguous overlap into a unique association.
+        diagonal = nearest["width_mm"] * sqrt(w * w + h * h) / w
+        if dist(_target(args)[:2], nearest["xyz_mm"][:2]) > diagonal:
+            return None, len(choices)
+    return nearest, len(choices)
 
 
 def _context(d, failure):
@@ -299,6 +311,8 @@ def _fit(d, args, target, failures):
     if _held(d):
         return -3, "已有持物迹象，再次张开可能丢失物体", {}
     box, count = _region(d, args)
+    if box is None and count:
+        return 0, "像素重叠但空间位置不一致，当前夹持几何未知", {"overlaps": count}
     if not box or box["width_mm"] < 1:
         return 0, "目标点缺少有效轮廓，是否能夹持未知", {}
     width = box["width_mm"]
