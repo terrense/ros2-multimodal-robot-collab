@@ -70,3 +70,14 @@ def test_offset_comes_from_grasp_and_requires_a_new_matching_surface():
     shifted = rig.locate_mm(target["u"], target["v"], target["height"])
     assert shifted == pytest.approx([base[0]+3, base[1]+35, base[2]], abs=2)
     assert goal["u"] == 480 and target["clearance"] == goal["clearance"]
+
+
+def test_reacquisition_requires_fresh_surface_and_rejects_multiple_neighbours():
+    data = frame("near the lamp")
+    previous = dict(data["regions"][2], id=99)
+    assert spatial.current_surface(data, previous)["id"] == 3
+    data["regions"][3].update(surface=previous["surface"], xyz_mm=[-90, 0, 30])
+    assert spatial.current_surface(data, previous) is None
+    data["regions"][3].pop("surface")
+    data["regions"][2]["surface"] = dict(previous["surface"], height=75)
+    assert spatial.current_surface(data, previous) is None

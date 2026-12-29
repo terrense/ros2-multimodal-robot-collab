@@ -56,6 +56,7 @@ class Observer:
         self.reference = None
         self.identity = None
         self.receiver = self.offset = None
+        self.landmark = None
 
     def remember(self, sensors, data, action):
         if action["skill"] == "grasp":
@@ -94,6 +95,22 @@ class Observer:
                 data["matches"][role] = self.engine.rank(sensors, data["regions"], phrase)
         if self.reference is None or not 5 < data["opening_mm"] < 70:
             spatial.resolve(self.engine, sensors, data)
+        destination = data["matches"].get("destination", {})
+        if destination.get("spatial"):
+            surface = next(r for r in data["regions"] if r["id"] == destination["best_id"])
+            self.landmark = {k: surface[k] for k in ("width_mm", "xyz_mm", "surface")}
+        elif self.landmark is not None and destination.get("status") == "uncertain":
+            # A retry can erase the subject relation. Keep the destination
+            # only if the *current* image independently recovers its surface.
+            surface = spatial.current_surface(data, self.landmark)
+            if surface is not None:
+                data["matches"]["destination"] = dict(
+                    destination, best_id=surface["id"], status="candidate", spatial=True
+                )
+            else:
+                self.landmark = None
+        else:
+            self.landmark = None
         if self.reference is not None:
             before, region = self.reference
             if 5 < data["opening_mm"] < 70:

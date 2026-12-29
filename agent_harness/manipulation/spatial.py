@@ -124,24 +124,36 @@ def resolve(engine, sensors, data):
     data["relation"] = op
 
 
+def current_surface(data, previous):
+    """Match only current observations, anchored to the original geometry."""
+    match = data["matches"].get("destination", {})
+    if not match:
+        return None
+    scores = _scores(match)
+    nearby = [
+        r for r in data["regions"] if r.get("surface")
+        and scores.get(r["id"], 0) >= 190
+        and abs(r["surface"]["height"] - previous["surface"]["height"]) <= 20
+        and math.dist(r["xyz_mm"][:2], previous["xyz_mm"][:2]) <= 22
+        and abs(r["width_mm"] - previous["width_mm"]) <= 15
+    ]
+    if not nearby:
+        return None
+    r = min(nearby, key=lambda v: math.dist(previous["xyz_mm"][:2], v["xyz_mm"][:2]))
+    if any(math.dist(r["xyz_mm"][:2], other["xyz_mm"][:2]) > 15 for other in nearby):
+        return None
+    return r
+
+
 def reassociate(data, previous, offset):
     """Recheck a stationary surface and offset a rim-held payload in the same yaw."""
     from . import rig
     from .vision import project
 
-    match = data["matches"].get("destination", {})
-    if not match or not offset or math.hypot(*offset) > 75:
+    r = current_surface(data, previous)
+    if not r or not offset or math.hypot(*offset) > 75:
         return
-    scores = _scores(match)
-    nearby = [
-        r for r in data["regions"] if r.get("surface")
-        and scores.get(r["id"], 0) >= 190
-        and math.dist(r["xyz_mm"][:2], previous["xyz_mm"][:2]) <= 22
-        and abs(r["width_mm"] - previous["width_mm"]) <= 15
-    ]
-    if not nearby:
-        return
-    r = min(nearby, key=lambda v: math.dist(previous["xyz_mm"][:2], v["xyz_mm"][:2]))
+    match = data["matches"]["destination"]
     goal = r["surface"]
     point = list(rig.locate(goal["u"], goal["v"], goal["height"]))
     for i in range(2):
