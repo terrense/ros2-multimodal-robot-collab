@@ -153,6 +153,22 @@ def test_blocked_depth_does_not_redirect_unresolved_pick_to_an_unrelated_outline
     assert "angle1_7" in g.actions(req)
 
 
+def test_two_empty_probes_do_not_require_a_viable_pick_to_break_a_loop():
+    req = reason.public([], frame(), True)
+    d = req["view"]["data"]
+    d.update(depth_available=True, execution=dict(skill="move", status="reached"))
+    d["regions"][0]["grasp_hypotheses"] = []
+    move = g.actions(req)["move_x+"]
+    req["history"] = [
+        dict(before=dict(opening_mm=78, xyz_mm=[x, 0, 223]), action=move) for x in (-120, -60)
+    ]
+    menu = g.actions(req)
+    assert "move_x+" not in menu and "move_y+" in menu
+    assert menu["wait_for_view"]["args"]["steps"] == 20
+    d["remaining"] = 19
+    assert "wait_for_view" not in g.actions(req)
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)

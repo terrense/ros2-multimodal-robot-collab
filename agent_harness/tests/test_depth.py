@@ -142,6 +142,7 @@ def test_contact_follow_reaches_updated_pose_and_still_requires_a_load():
             break
     report = arm.receipt()
     assert report["stage"] == "close" and report["status"] == "empty_closure"
+    assert 12 <= report["track_start_tick"] < report["stage_steps"]["transit"]
     assert report["track_samples"] >= 5 and report["correction_mm"][1] > 30
     assert abs(report["actual_mm"][1] - (-30 + t - 13)) <= 6
     assert report["steps"] == t

@@ -251,7 +251,10 @@ def actions(request, *, rejected=None):
     open_probe = (
         recent_moves
         and data["opening_mm"] >= 70
-        and any(a["skill"] == "grasp" for a in allowed.values())
+        and (
+            any(a["skill"] == "grasp" for a in allowed.values())
+            or (data.get("depth_available") and data.get("regions"))
+        )
         and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     )
     fragile = (
@@ -270,6 +273,11 @@ def actions(request, *, rejected=None):
         and len(allowed) >= 3
     ):
         visited = [h["before"]["xyz_mm"] for h in history[-2:] if "xyz_mm" in h["before"]]
+        if open_probe and not any(a["skill"] == "grasp" for a in allowed.values()):
+            # New public frames can arrive while the hand remains still.
+            # Keep a short inspection available alongside a longer dwell.
+            if data["remaining"] >= 20:
+                allowed["wait_for_view"] = dict(skill="wait", args=dict(steps=20))
         for key, act in list(allowed.items()):
             if act["skill"] != "move" or len(allowed) < 3:
                 continue
