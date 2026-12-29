@@ -134,11 +134,41 @@ def _destination_contacts(data):
     ]
 
 
+def _unverified_substitutes(data):
+    """Do not substitute an unrelated silhouette for a blocked 3-D pinch.
+
+    Re-evaluate the ambiguity from scratch. A newly clear depth contact,
+    independent stereo estimate or distinct subject match lifts the veto.
+    """
+    if not data.get("depth_available"):
+        return []
+    roles = data.get("language", {})
+    subject, destination = roles.get("subject"), roles.get("destination")
+    if not subject or not destination or subject == destination:
+        return []
+    matches = data.get("matches", {})
+    pick = matches.get("subject", {})
+    if pick.get("status") != "uncertain":
+        return []
+    regions = data["regions"]
+    if not any(r.get("finger_obstacle") and r.get("depth_contact") for r in regions):
+        return []
+    supported = [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
+    ]
+    return [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p not in supported
+    ]
+
+
 def actions(request, *, rejected=None):
     data = request["view"]["data"]
     result = {}
     memory = request.get("memory")
     destination = _destination_contacts(data) if memory is not None else []
+    unverified = _unverified_substitutes(data) if memory is not None else []
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -179,6 +209,8 @@ def actions(request, *, rejected=None):
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
                 why = "destination_conflict"
+            elif action["skill"] == "grasp" and action["args"] in unverified:
+                why = "unverified_substitute"
             elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 why = "no_load_signal"
             elif feedback.outside(data, action):

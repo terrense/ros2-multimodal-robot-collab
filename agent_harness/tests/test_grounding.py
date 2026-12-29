@@ -125,6 +125,34 @@ def test_narrow_guarded_move_does_not_certify_a_drop(gap):
     assert not g.feedback.narrow_stop(end["data"])
 
 
+def test_blocked_depth_does_not_redirect_unresolved_pick_to_an_unrelated_outline():
+    req = reason.public([], frame(), True)
+    d = req["view"]["data"]
+    d.update(depth_available=True, language={"subject": "part", "destination": "shelf"},
+             matches={"subject": dict(status="uncertain")})
+    region = d["regions"][0]
+    blocked = dict(region, id=3, finger_obstacle=True,
+                   depth_contact=dict(u=500, v=400, height=25, yaw=0), grasp_hypotheses=[])
+    d["regions"].append(blocked)
+    rejected = {}
+    menu = g.actions(req, rejected=rejected)
+    assert rejected["grasp_7"] == "unverified_substitute"
+    assert "wait" in menu and "move_x+" in menu
+    region["depth_contact"] = region["grasp_hypotheses"][0]
+    assert "grasp_7" in g.actions(req) and "angle1_7" not in g.actions(req)
+    region["stereo_confidence"] = 45
+    assert "angle1_7" in g.actions(req)
+    region["stereo_confidence"] = 0
+    blocked["finger_obstacle"] = False
+    assert "angle1_7" in g.actions(req)
+    blocked["finger_obstacle"] = True
+    d["matches"]["subject"] = dict(status="candidate", best_id=7)
+    assert "angle1_7" in g.actions(req)
+    d["matches"]["subject"] = dict(status="uncertain")
+    d["depth_available"] = False
+    assert "angle1_7" in g.actions(req)
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)
