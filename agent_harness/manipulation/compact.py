@@ -92,7 +92,7 @@ def suppress(action, data, failures):
         and last.get("moved_mm", 0) > max(10, 2 * sum(x*x for x in err) ** 0.5)
     ):
         return False
-    veto = {"blocked", "timeout", "out_of_bounds", "empty_closure", "no_motion",
+    veto = {"blocked", "timeout", "out_of_bounds", "empty_closure", "lift_gap_lost", "no_motion",
             "insufficient_budget"}
     return any(f["suspect"] in veto for f in matches)
 

@@ -47,6 +47,58 @@ def test_free_mentions_require_visible_text():
         g.queries(text, '{"subject":"cog","destination":"shelf","pose":1}')
 
 
+def test_distinct_receiving_region_does_not_become_the_only_pick():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    receiver = data["regions"][0]
+    subject = dict(receiver, id=3, grasp_hypotheses=[])
+    data["regions"].append(subject)
+    data["language"] = {"subject": "amber cog", "destination": "shelf"}
+    data["matches"] = {
+        "subject": dict(status="candidate", best_id=3),
+        "destination": dict(status="candidate", best_id=7),
+    }
+    refused = {}
+    menu = g.actions(request, rejected=refused)
+    assert len(menu) >= 2 and not any(a["skill"] == "grasp" for a in menu.values())
+    assert refused["angle1_7"] == refused["grasp_7"] == "destination_conflict"
+    data["opening_mm"] = 31
+    assert "release_7" in g.actions(request)
+    data["opening_mm"] = 78
+    subject["grasp_hypotheses"] = receiver["grasp_hypotheses"][:1]
+    assert "grasp_7" in g.actions(request)
+    assert "angle1_7" not in g.actions(request)
+    data["matches"]["subject"]["status"] = "uncertain"
+    assert "angle1_7" in g.actions(request)
+    data["matches"]["subject"] = dict(status="candidate", best_id=7)
+    assert "angle1_7" in g.actions(request)
+
+
+@pytest.mark.parametrize("phase, cause", [("close", "empty_closure"), ("lift", "lift_gap_lost")])
+def test_ambiguous_gap_is_resolved_by_execution_phase(phase, cause):
+    start, end = frame(), frame()
+    act = g.actions(reason.public([], start, True))["grasp_7"]
+    end["seq"] = 1
+    end["data"].update(
+        opening_mm=4,
+        execution=dict(skill="grasp", stage=phase, status="empty_closure",
+                       transport_gap_lost=phase == "lift", lift_z_gap_mm=[[31, 34], [86, 4]]),
+        xyz_mm=[0, 0, 86],
+    )
+    prefix = [dict(frame=start, action=act, options=[act])]
+    memory = recovery.prepare(prefix, end)
+    assert memory["failures"][-1]["suspect"] == cause
+    assert not memory["accepted"]
+    request = reason.public(prefix, end, True)
+    assert "grasp_7" not in g.actions(request)
+    report = g.feedback.explain(request)
+    if phase == "lift":
+        assert report["initial_lift_gap_mm"] == 34
+        assert report["rise_before_gap_loss_mm"] == 55
+    else:
+        assert "rise_before_gap_loss_mm" not in report
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)

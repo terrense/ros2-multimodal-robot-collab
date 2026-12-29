@@ -62,6 +62,16 @@ def _frame(frame, seq):
             }
         )
         d["motion_status"] = receipt["status"]
+        # A failed transport can end with exactly the same aperture as an
+        # empty close. Preserve the actuator status, but distinguish the two
+        # in the failure memory and in counterfactual repeat penalties.
+        if (
+            receipt.get("skill") == "grasp"
+            and receipt.get("stage") == "lift"
+            and receipt.get("transport_gap_lost") is True
+            and receipt["status"] in {"empty_closure", "close_unconfirmed"}
+        ):
+            d["motion_status"] = "lift_gap_lost"
         if "correction_mm" in receipt:
             d["correction_mm"] = _vec(receipt["correction_mm"])
         d["preflight_only"] = receipt.get("stage") == "guard"

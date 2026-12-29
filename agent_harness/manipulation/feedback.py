@@ -65,6 +65,10 @@ def explain(request):
         report["hover_adjustment_mm"] = m["correction_mm"]
     if m.get("transport_gap_lost"):
         report["load_signal_lost"] = True
+        if m.get("stage") == "lift" and m.get("lift_z_gap_mm"):
+            z, aperture = m["lift_z_gap_mm"][0]
+            report["initial_lift_gap_mm"] = aperture
+            report["rise_before_gap_loss_mm"] = d["xyz_mm"][2] - z
     return report
 
 

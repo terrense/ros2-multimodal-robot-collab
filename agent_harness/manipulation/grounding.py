@@ -98,10 +98,37 @@ class Observer:
             data["identity"] = self.identity
 
 
+def _destination_contacts(data):
+    """Protect a distinct receiving region for this observation only.
+
+    Rank both phrases independently. A missing match, ambiguous role or
+    merged crop is insufficient to suppress a grasp. Never persist image IDs.
+    """
+    phrases = data.get("language", {})
+    matches = data.get("matches", {})
+    ids = []
+    for role in ("subject", "destination"):
+        match = matches.get(role, {})
+        best = match.get("best_id")
+        if not phrases.get(role) or match.get("status") != "candidate" or best is None:
+            return []
+        ids.append(best)
+    if ids[0] == ids[1] or phrases["subject"] == phrases["destination"]:
+        return []
+    by_id = {r["id"]: r for r in data["regions"]}
+    if any(i not in by_id for i in ids):
+        return []
+    return [
+        p for p in by_id[ids[1]].get("grasp_hypotheses", [])
+        if p not in by_id[ids[0]].get("grasp_hypotheses", [])
+    ]
+
+
 def actions(request, *, rejected=None):
     data = request["view"]["data"]
     result = {}
     memory = request.get("memory")
+    destination = _destination_contacts(data) if memory is not None else []
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -129,6 +156,8 @@ def actions(request, *, rejected=None):
             why = None
             if action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
+            elif action["skill"] == "grasp" and action["args"] in destination:
+                why = "destination_conflict"
             elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 why = "no_load_signal"
             elif feedback.outside(data, action):
