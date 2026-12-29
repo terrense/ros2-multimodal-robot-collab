@@ -183,6 +183,10 @@ def augment(s, regions):
             if quality < 45 and mode != "edge" and "depth_contact" in r:
                 candidates.insert(0, r["depth_contact"])
         valid = []
+        if r.get("finger_obstacle"):
+            # Reject pinches through a measured obstruction. An independent
+            # orientation must be measured again before descending.
+            candidates = []
         for p in candidates:
             if not (0 <= p["u"] <= 999 and 0 <= p["v"] <= 999 and 0 <= p["height"] <= 260):
                 continue

@@ -21,6 +21,24 @@ def _points(depth):
     return points
 
 
+def _finger_obstacle(points, center, yaw, height, top):
+    """Positive evidence in either open finger's descent path, in mm.
+
+    Look along the jaw's local Y axis, outside the 70 mm maximum cap
+    width. Exclude the table and high returns from the arm itself. Missing
+    returns cannot certify clearance.
+    """
+    z = points[:, :, 2]
+    sample = points[(z >= height - 4) & (z <= top + 25), :2] - center
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    along, across = (sample @ [[c, -s], [s, c]]).T
+    for side in (-1, 1):
+        strip = (abs(along) <= 10) & (side * across >= 40) & (side * across <= 53)
+        if strip.sum() >= 5 and np.ptp(along[strip]) >= 7:
+            return True
+    return False
+
+
 def _caps(s):
     points = _points(s["depth_m"])
     z = np.ascontiguousarray(points[:, :, 2])
@@ -84,6 +102,7 @@ def _caps(s):
                 split=False,
                 depth_top_mm=top,
                 depth_width_mm=round(short),
+                finger_obstacle=_finger_obstacle(points, center, yaw, height, top),
                 depth_contact=contact,
             ),
         )
@@ -104,7 +123,10 @@ def add_contacts(s, pairs):
         ]
         if len(matches) == 1 and "depth_contact" not in matches[0]:
             matches[0].update(
-                {k: cap[k] for k in ("depth_top_mm", "depth_width_mm", "depth_contact")}
+                {
+                    k: cap[k]
+                    for k in ("depth_top_mm", "depth_width_mm", "depth_contact", "finger_obstacle")
+                }
             )
         elif len(added) < 4:
             cap["depth_only"] = True
@@ -127,6 +149,7 @@ class ContactTrack:
         self.top = cap["depth_top_mm"]
         self.yaw = cap["depth_contact"]["yaw"]
         self.samples = [(0, *cap["xyz_mm"][:2])]
+        self.obstructed = int(cap.get("finger_obstacle", False))
         self.lost = False
 
     def observe(self, tick, sensors):
@@ -145,11 +168,13 @@ class ContactTrack:
                 and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
                 and np.hypot(px - x, py - y) <= 4 + 2 * (tick - t)
             ):
-                near.append((tick, px, py))
+                near.append((px, py, r.get("finger_obstacle", False)))
         if len(near) > 1:
             self.lost = True
         elif near:
-            self.samples.append(near[0])
+            px, py, blocked = near[0]
+            self.samples.append((tick, px, py))
+            self.obstructed = self.obstructed + 1 if blocked else 0
 
     def motion(self, tick):
         """No extrapolation from a single displacement or a stale hover view."""

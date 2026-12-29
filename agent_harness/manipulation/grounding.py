@@ -191,19 +191,34 @@ def actions(request, *, rejected=None):
         if rejected is not None:
             rejected["open"] = "unguarded_drop"
     # A successful relative motion can still consume every remaining decision.
-    # Leave the repeated direction and recently visited positions out for one
-    # choice only if a feasible grasp is available. Compare measured centres,
-    # not action signs: a partial move may not have reached its setpoint.
+    # A shrinking, visually supported load is especially vulnerable to repeated
+    # translations. Preserve inspection and release choices, never auto-drop.
     history = request.get("history", [])
-    if (
+    recent_moves = (
         memory is not None
         and len(history) >= 2
+        and all(h["action"]["skill"] == "move" and "before" in h for h in history[-2:])
+    )
+    open_probe = (
+        recent_moves
         and data["opening_mm"] >= 70
+        and any(a["skill"] == "grasp" for a in allowed.values())
+        and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
+    )
+    fragile = (
+        recent_moves
+        and 5 < data["opening_mm"] < 70
+        and (data.get("identity") or {}).get("status") == "supported"
+        and data.get("language", {}).get("destination")
+        and any(a["skill"] == "release" for a in allowed.values())
+        and data["opening_mm"] <= history[-1]["before"]["opening_mm"]
+        <= history[-2]["before"]["opening_mm"] < 70
+        and data["opening_mm"] < history[-2]["before"]["opening_mm"]
+    )
+    if (
+        (open_probe or fragile)
         and (data.get("execution") or {}).get("status") == "reached"
         and len(allowed) >= 3
-        and any(a["skill"] == "grasp" for a in allowed.values())
-        and all(h["action"]["skill"] == "move" for h in history[-2:])
-        and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     ):
         visited = [h["before"]["xyz_mm"] for h in history[-2:] if "xyz_mm" in h["before"]]
         for key, act in list(allowed.items()):
@@ -214,7 +229,9 @@ def actions(request, *, rejected=None):
             if repeat or any(math.dist(endpoint, old) <= 10 for old in visited):
                 del allowed[key]
                 if rejected is not None:
-                    rejected[key] = "repeated_open_probe" if repeat else "recent_viewpoint"
+                    rejected[key] = "recent_viewpoint"
+                    if repeat:
+                        rejected[key] = "shrinking_load_gap" if fragile else "repeated_open_probe"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:

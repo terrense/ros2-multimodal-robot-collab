@@ -82,6 +82,9 @@ class Arm:
         counts[stage] = counts.get(stage, 0) + 1
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
+            if stage in {"transit", "descend"} and self._track.obstructed >= 2:
+                self._report["finger_obstacle"] = True
+                raise _Stop("blocked")
         return s
 
     @staticmethod
@@ -324,6 +327,9 @@ class Arm:
                 from .depth import ContactTrack
 
                 self._track = ContactTrack.start(s, a)
+                if self._track is not None and self._track.obstructed:
+                    self._report["finger_obstacle"] = True
+                    raise _Stop("blocked")
         # During a release, never issue an opening pulse on the way to the goal.
         # A fresh client may not know the active setpoint, so hold it with zero.
         transit_grip = -1 if grasp else max(0, self.grip)

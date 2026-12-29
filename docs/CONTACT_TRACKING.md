@@ -14,6 +14,8 @@ This distinction follows [OpenRUA’s staged grasp verification](https://github.
 * Tracking starts only for an exact depth proposal chosen by the planner. The arm samples registered depth every third control reply. Width, top, jaw angle and displacement must be compatible. Ambiguous associations terminate tracking.
 * At hover, five or more samples are needed. The linear fit uses at most twelve recent detections, a maximum residual of 3 mm and a speed band of 0.4–2 mm per control tick. These are engineering heuristics. A static or unresolved fit follows the ordinary hover path.
 * A moving fit first realigns above the work surface, then updates the descent target with a three-tick lead. Long occlusions and corrections beyond 95 mm interrupt motion. Workspace limits, grip thresholds, two-sample arrival checks and remaining-budget checks still apply.
+* The controller projects two open-finger strips along the measured jaw axis. Five spatially distributed depth samples at contact height in either strip are evidence of obstruction. A blocked initial strip withholds the proposal. Two successive blocked updates interrupt motion before closure. Missing or high depth samples cannot certify free space.
+* After two free moves with matching held appearance and a shrinking aperture, the menu withholds another repetition or return to a just-visited position for one choice when a release is available. The model still chooses. Release is never automatic.
 
 Fixed-rate sensor feedback is assumed. Sudden reversals, clutter with identical profiles, bad camera calibration and side grasps remain limitations. RGB-only adapters do not run the depth tracker. A selected grasp still needs independent identity and hold verification. A depth fit cannot read an object label.
 

@@ -123,6 +123,7 @@ class Session:
             regions=len(data["regions"]),
             depth_available=s.get("depth_m") is not None,
             depth_contacts=sum("depth_contact" in r for r in data["regions"]),
+            obstructed_regions=sum(bool(r.get("finger_obstacle")) for r in data["regions"]),
             graspable_regions=sum(bool(r.get("grasp_hypotheses")) for r in data["regions"]),
             destination_conflicts=len(avoided),
             opening_mm=data["opening_mm"],

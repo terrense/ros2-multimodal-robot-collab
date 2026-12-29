@@ -122,6 +122,25 @@ def test_disjoint_proposals_and_model_final_say():
             g.expand(stage, request, reply)
 
 
+def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    data.update(opening_mm=8, identity={"status": "supported"},
+                execution={"skill": "move", "status": "reached"},
+                language={"destination": "shelf"})
+    move = g.actions(request)["move_x+"]
+    request["history"] = [
+        dict(before=dict(opening_mm=10, xyz_mm=[-120, 0, 223]), action=move),
+        dict(before=dict(opening_mm=9, xyz_mm=[-60, 0, 223]), action=move),
+    ]
+    rejected = {}
+    choices = g.actions(request, rejected=rejected)
+    assert rejected["move_x+"] == "shrinking_load_gap"
+    assert "release_7" in choices and "wait" in choices
+    data["opening_mm"] = 10
+    assert "move_x+" in g.actions(request)
+
+
 @pytest.mark.parametrize("status", ["mismatch", "uncertain"])
 def test_unconfirmed_identity_never_enters_positive_memory(status):
     x = frame()
