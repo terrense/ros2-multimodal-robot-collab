@@ -55,21 +55,32 @@ class Observer:
         self.previous = []
         self.reference = None
         self.identity = None
+        self.receiver = self.offset = None
 
     def remember(self, sensors, data, action):
         if action["skill"] == "grasp":
             self.reference = None
             self.identity = None
+            self.receiver = self.offset = None
             a = action["args"]
             for region in data["regions"]:
                 if a in region.get("grasp_hypotheses", []):
                     self.reference = (sensors, region)
+                    destination = data.get("matches", {}).get("destination", {})
+                    if destination.get("spatial") and region.get("grasp_mode") == "edge":
+                        from . import rig
+
+                        self.receiver = next(
+                            (r for r in data["regions"] if r["id"] == destination["best_id"]), None
+                        )
+                        xyz = rig.locate_mm(a["u"], a["v"], a["height"])
+                        self.offset = [xyz[j] - region["xyz_mm"][j] for j in (0, 1)]
                     break
         # Sending an open or transport request is not evidence of release.
         # Preserve appearance until an actual aperture reading refutes a load.
 
     def enrich(self, sensors, data):
-        from . import geometry3d
+        from . import geometry3d, spatial
 
         geometry3d.augment(sensors, data["regions"])
         if self.engine is None:
@@ -81,12 +92,16 @@ class Observer:
         for role, phrase in self.phrases.items():
             if phrase and data["regions"]:
                 data["matches"][role] = self.engine.rank(sensors, data["regions"], phrase)
+        if self.reference is None or not 5 < data["opening_mm"] < 70:
+            spatial.resolve(self.engine, sensors, data)
         if self.reference is not None:
             before, region = self.reference
             if 5 < data["opening_mm"] < 70:
                 self.identity = self.engine.verify(
                     before, sensors, region, self.phrases.get("subject", "")
                 )
+                if self.receiver and self.identity.get("status") == "supported":
+                    spatial.reassociate(data, self.receiver, self.offset)
             elif feedback.narrow_stop(data) and (
                 data.get("carried") or (self.identity or {}).get("status") == "supported"
             ):
@@ -169,6 +184,7 @@ def actions(request, *, rejected=None):
     memory = request.get("memory")
     destination = _destination_contacts(data) if memory is not None else []
     unverified = _unverified_substitutes(data) if memory is not None else []
+    spatial_pick = data.get("matches", {}).get("subject", {})
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -180,6 +196,8 @@ def actions(request, *, rejected=None):
             label = prefix if i == 0 else f"{prefix}_alt{i}" if prefix == "rim" else f"angle{i}"
             result[label + "_" + key] = dict(skill="grasp", args=p)
         goal = r.get("surface") or dict(u=r["u"], v=r["v"], height=r["z_hint_mm"], clearance=95)
+        if memory is not None and r.get("centered_release"):
+            goal = r["centered_release"]
         result["release_" + key] = dict(skill="release", args=goal)
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
@@ -224,6 +242,14 @@ def actions(request, *, rejected=None):
                     rejected[name] = why
                 continue
         allowed[name] = action
+    if memory is not None and spatial_pick.get("spatial"):
+        target = "_" + str(spatial_pick["best_id"])
+        if any(k.endswith(target) and a["skill"] == "grasp" for k, a in allowed.items()):
+            for key, a in list(allowed.items()):
+                if a["skill"] == "grasp" and not key.endswith(target):
+                    del allowed[key]
+                    if rejected is not None:
+                        rejected[key] = "spatial_conflict"
     # A matching lifted appearance plus a mid-gap is enough to guard against
     # dropping, even if a concurrent silhouette test is inconclusive. Avoid
     # upgrading uncertain identity or awarding a successful hold.
@@ -354,6 +380,14 @@ def prepare(stage, request):
                 context["previous_frame_subject_match"] = previous
         context["visible_phrases"] = data.get("language", {})
         context["CLIP_region_ranking"] = evidence
+        if data.get("relation"):
+            context["spatial_match"] = dict(
+                relation=data["relation"],
+                subject=data["matches"]["subject"]["best_id"],
+                destination=data["matches"]["destination"]["best_id"],
+            )
+        if data.get("aligned_destination"):
+            context["observed_placement_candidate"] = "release_" + str(data["aligned_destination"])
         tip = visual_option(request, choices)
         if tip:
             context["visual_candidate"] = tip
