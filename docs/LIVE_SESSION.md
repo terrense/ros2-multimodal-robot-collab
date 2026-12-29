@@ -1,0 +1,36 @@
+# 从观测到控制回执
+
+`agent_harness.manipulation.session.Session` 把已有的闭环接到同步传感器流。一次会话只处理一个自然语言指令，控制帧和模型轮数分别计数。外部驱动负责相机标定、执行器映射、原生终止判定和评测记录。参见[独立评测仓库](https://github.com/terrense/rua-crossbench)。
+
+## 接入
+
+使用 `requirements-core.txt` 和项目固定的本地视觉编码器。设置 `RUA_CLIP_DIR`、`RUA_MODEL_URL`、`RUA_MODEL_NAME` 和一个新的 `RUA_RUN_DIR`。模型服务应支持本机 HTTP、Chat Completions 的 JSON Schema 约束和 token 计数。先按设备的公开几何信息调用 `rig.configure` 或 `rig.configure_public`，然后在同一个执行上下文内运行会话。
+
+```python
+from agent_harness.manipulation.session import Session
+
+def drive(instruction, read_frame, apply_control, horizon):
+    agent = Session(instruction, horizon=horizon, turns=6)
+    try:
+        for _ in range(horizon):
+            command = agent.step(read_frame())
+            if command is None:
+                break
+            if apply_control(command):  # Driver signals native termination.
+                break
+    finally:
+        agent.close()
+```
+
+每个输入帧包含工作平面坐标系下的 `pos`（米）、`quat`（xyzw）、`opening`（实测指垫间距，米）和 `images`（主视角、腕相机两张校正后的 RGB 图）。每次输出一个归一化 7 维 OSC 指令。前六维为位移与旋转增量，最后一维正数闭合、负数张开、零保持。驱动必须等待新反馈再调用下一步。请勿给策略传入任务编号、目标真值、原生判分或未来状态。
+
+会话沿用语言解析、视觉定位、候选生成、反事实比较、工具调度、执行账本与恢复记忆。后端线程在等待新观测时会暂停。动作选择后，机械臂使用逐帧反馈执行技能。模型推理、动作、测量和回执写入会话专属的 `events.jsonl`，工具账本另存为 SQLite。若外部环境在动作中途终止，已经发出的控制量可以多于已确认回执覆盖的步数。
+
+## 抓取信号如何解释
+
+* 接近末段将平移增益从 36 平滑降至 18，保留原有水平 5 mm、垂直 6 mm、旋转 0.06 rad 的连续两帧验收条件。相同的指令在不同执行器上可能产生不同的实际位移。
+* 闭合与张开阶段按帧记录实际开度和阶段步数。跟踪停滞可能源于接触或受阻。张开目标表示最低净空，跟踪器的 2 mm 容差不改变技能的 70 mm 验收条件。
+* 抬升、放置途中，以及已发闭合指令且起始开度处于持物区间的移动，都检查新一帧的夹爪间距。四舍五入至毫米后，间距 ≤5 或 ≥70 会中断动作，并保留首次矛盾读数。单帧异常可能误停，尚无力传感或物理接触证明。
+* `reached` 表示技能通过运动验收。视觉证据、夹爪间距与任务完成分开记录。闭环必须再读图像并检查目标，严禁把局部运动验收当成任务得分。
+
+参见[反馈模块的来源、许可和边界](SYSTEM1_SOURCES.md)。本实现参考 [OpenRUA 的分阶段检查](https://github.com/terminalworld/OpenRUA/blob/85c0673a4c546c52958339149e69e06cccf6f9ea/openrua/sandbox/workspace/docs/40-patterns.md) 和 [Uni 的开度跟踪](https://github.com/Open-RUA/uni-robot-agent/blob/96c72ba9dc6f840deac8ff5cba001c91f4100bd2/uni_robot_agent/tools/gripper/opening.py)。仅开度跟踪器接入了当前夹爪环路，位姿跟踪器保留为独立工具。

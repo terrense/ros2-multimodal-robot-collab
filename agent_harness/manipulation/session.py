@@ -10,11 +10,16 @@ from pathlib import Path
 
 import numpy as np
 
+from agent_harness.agent.budgets import TURNS
 from agent_harness.manipulation import episode, grounding, rgb
 from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.semantic import Semantic
 
 from .model_transport import LocalModel
+
+
+class _StreamClosed(episode.End):
+    """Only the owner ending the sensor stream is a normal early exit."""
 
 
 class Stream(episode.BrokerBackend):
@@ -27,7 +32,7 @@ class Stream(episode.BrokerBackend):
     def read_frame(self, seq):
         data = self.frames.get()
         if data is None:
-            raise episode.End
+            raise _StreamClosed
         return dict(seq=seq, data=data)
 
     def transact(self, stage, data):
@@ -71,6 +76,7 @@ class Session:
         self.low = None
         self.seq = 0
         self.closed = False
+        self.failed = False
         self.thread = None
         self.log("begin", instruction=instruction, horizon=horizon, turns=self.turns)
 
@@ -84,8 +90,10 @@ class Session:
                 self.backend, self.path / "ledger.sqlite", lambda: None
             )
             self.log("loop_end", reason=result.failure, receipts=len(result.receipts))
-        except episode.End:
-            pass
+            if result.failure != TURNS or len(result.receipts) != self.turns:
+                raise RuntimeError(f"unexpected planner termination: {result.failure}")
+        except _StreamClosed:
+            self.log("stream_closed", dispatched=len(self.backend.history))
         except Exception as exc:
             self.backend.out.put(exc)
         finally:
@@ -139,8 +147,18 @@ class Session:
         return self.arm.execute(s, action, remaining=self.remaining)
 
     def step(self, s):
+        if self.failed:
+            raise RuntimeError("cannot resume a failed session")
         if self.closed:
             return None
+        try:
+            return self._step(s)
+        except Exception as error:
+            self.failed = True
+            self.log("session_error", kind=type(error).__name__)
+            raise
+
+    def _step(self, s):
         if self.motion is not None:
             here = mm(s)
             if here[2] < self.low[2]:
@@ -173,8 +191,21 @@ class Session:
                 self.thread.join(timeout=4)
                 if self.thread.is_alive():
                     raise TimeoutError("RUA did not close its tool client")
-            self.log("end", remaining=self.remaining)
+            # Native termination may leave a control without a subsequent
+            # sensor frame. Do not advance the generator or infer its effect.
+            if self.motion is not None:
+                self.log(
+                    "motion_unverified",
+                    stage=self.arm.receipt().get("stage"),
+                    reason="no_terminal_observation",
+                )
+            pending_error = None
             while not self.backend.out.empty():
                 failure = self.backend.out.get_nowait()
                 if isinstance(failure, Exception):
-                    raise failure
+                    pending_error = failure
+                    self.failed = True
+                    break
+            self.log("end", remaining=self.remaining, failed=self.failed)
+            if pending_error is not None:
+                raise pending_error
