@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from . import rig
+from .tracking import OpeningTracker
 from .vision import locate
 
 
@@ -27,6 +28,8 @@ class Arm:
     STALL_STEPS = 6
     SETTLE_STEPS = 4  # Additional stall grace only, never extend the stage or skill budget.
     REPOSITION_XY = 0.010
+    EMPTY_MM = 5
+    OPEN_MM = 70
 
     def __init__(self):
         self.grip = -1
@@ -69,6 +72,10 @@ class Arm:
             self.grip = int(cmd[-1])
         s = yield cmd
         self._read(s)
+        # Count only fresh responses. A stage may recur after wrist correction.
+        counts = self._report["stage_steps"]
+        stage = self._report["stage"]
+        counts[stage] = counts.get(stage, 0) + 1
         return s
 
     @staticmethod
@@ -90,19 +97,27 @@ class Arm:
         self._check_bounds(goal)
         # Slow down on final approach with a possible payload. Two samples
         # inside tolerance can still reflect a fast crossing, not a hold.
-        placing = self._report["skill"] == "release"
+        # A view adjustment can carry the same load as an explicit release.
+        # Only arm the guard for a free move when closure was commanded and
+        # the *starting* aperture is consistent with retaining something.
+        gap = self._report["opening_mm"]
+        loaded_move = stage == "move" and self.grip > 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        placing = self._report["skill"] == "release" or loaded_move
+        if loaded_move:
+            self._report["guarded_move"] = True
         previous_pos = None
         stable = 0
         best, stale = np.inf, 0
         previous, closing, grace = None, 0, 0
         for n in range(limit + 1):
-            if self._report["skill"] == "release":
-                # The jaw setpoint does not prove a retained load. Stop before
-                # descending or opening if the public aperture contradicts it.
+            if placing or stage == "lift":
+                # A transient loss can disappear by the endpoint. Preserve the
+                # first contradictory measurement and stop before the next tick.
                 gap = self._report["opening_mm"]
-                if not 5 < gap < 70:
+                self._report["min_gap_mm"] = min(gap, self._report.get("min_gap_mm", gap))
+                if not self.EMPTY_MM < gap < self.OPEN_MM:
                     self._report["transport_gap_lost"] = True
-                    raise _Stop("empty_closure" if gap <= 5 else "close_unconfirmed")
+                    raise _Stop("empty_closure" if gap <= self.EMPTY_MM else "close_unconfirmed")
             dp = goal - s["pos"]
             dr = self._orientation_error(s)
             angle = float(np.linalg.norm(dr))
@@ -144,8 +159,15 @@ class Arm:
             if n == limit:
                 raise _Stop("timeout")
             self._require(1 + reserve)
+            gain = 18 if placing else 36
+            if stage == "descend" and not placing:
+                # At 50 mm per full OSC command, gain 36 can request 1.8 times
+                # the remaining displacement. Taper to 0.9 near contact. Keep
+                # the same pose gates, stall logic, and number of observations.
+                blend = np.clip((np.linalg.norm(dp) - 0.010) / 0.020, 0, 1)
+                gain = 18 * (1 + blend)
             cmd = np.r_[
-                np.clip(dp * (18 if placing else 36), -1, 1),
+                np.clip(dp * gain, -1, 1),
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
@@ -160,11 +182,31 @@ class Arm:
 
     def _jaw(self, s, close, n, goal=None):
         self._stage(s, "close" if close else "open", s["pos"] if goal is None else goal)
-        s = yield from self.keep(s, n, grip=1 if close else -1)
+        self._require(n)
+        # Track preload closure or the minimum open clearance, without assuming
+        # a particular maximum jaw span. Retain the original command duration.
+        target = 0 if close else self.OPEN_MM
+        tracker = OpeningTracker(target / 1000)
+        jaw = dict(
+            start_mm=self._report["opening_mm"],
+            target_mm=target,
+            tolerance_mm=round(1000 * tracker.tolerance_m),
+            samples_mm=[],
+        )
+        self._report["jaw"] = jaw
+        for _ in range(n):
+            s = yield from self.keep(s, 1, grip=1 if close else -1)
+            gap = max(0.0, float(s["opening"]))
+            measured = gap if close else min(gap, tracker.target_m)
+            result = tracker.update(measured)
+            jaw["samples_mm"].append(self._report["opening_mm"])
+            jaw["tracking"] = result["opening_status"]
+        # A plateau above zero may reflect contact or an obstruction. The
+        # tracking tolerance never overrides the skill's original aperture gate.
         opening = self._report["opening_mm"]
-        if close and opening >= 70:
+        if close and opening >= self.OPEN_MM:
             raise _Stop("close_unconfirmed")
-        if not close and opening < 70:
+        if not close and opening < self.OPEN_MM:
             raise _Stop("open_unconfirmed")
         return s
 
@@ -248,26 +290,20 @@ class Arm:
                     s = yield from self.target(
                         s, [x, y, travel], stage="transit", reserve=reserve, grip=transit_grip
                     )
-            if self._report["opening_mm"] < 70:
+            if self._report["opening_mm"] < self.OPEN_MM:
                 raise _Stop("open_unconfirmed")
         # A release height can coincide exactly with the transit waypoint.
         # In that case the very same target has just passed the checks above.
         if grasp or not np.array_equal(hover, goal):
-            s = yield from self.target(
-                s, goal, stage="descend", reserve=reserve, grip=transit_grip
-            )
+            s = yield from self.target(s, goal, stage="descend", reserve=reserve, grip=transit_grip)
         if not grasp:
             yield from self._jaw(s, False, opening_steps, goal)
             return
         self._require(reserve)
         s = yield from self._jaw(s, True, closing_steps, goal)
-        if self._report["opening_mm"] <= 5:
+        if self._report["opening_mm"] <= self.EMPTY_MM:
             raise _Stop("empty_closure")
         yield from self.target(s, [x, y, lift_z], stage="lift")
-        if self._report["opening_mm"] <= 5:
-            raise _Stop("empty_closure")
-        if self._report["opening_mm"] >= 70:
-            raise _Stop("close_unconfirmed")
 
     def execute(self, s, action, remaining=None):
         """Yield bounded 7D OSC controls for one skill, consuming only fresh public sensors.
@@ -280,7 +316,12 @@ class Arm:
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
         self._report = dict(
-            skill=action["skill"], status="running", steps=0, estimated_steps=0, grip_changed=False
+            skill=action["skill"],
+            status="running",
+            steps=0,
+            estimated_steps=0,
+            grip_changed=False,
+            stage_steps={},
         )
         self._stage(s, "guard", s["pos"])
         try:
