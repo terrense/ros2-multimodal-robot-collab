@@ -10,9 +10,9 @@ from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.vision import project
 
 
-def stream(*, controller=Arm, scale=0.012, delay=0, stop_at=None, gap=34, loss=None, budget=170):
+def stream(*, controller=None, scale=0.012, delay=0, stop_at=None, gap=34, loss=None, budget=170):
     """Apply deterministic sensor increments to test the command envelope."""
-    arm = controller()
+    arm = controller() if controller else Arm(ramped_lift=True)
     u, v = project([0, 0, 0.050], 999)
     action = dict(skill="grasp", args=dict(u=u, v=v, height=50, yaw=0))
     x, y, _ = rig.locate(u, v, 50)
@@ -48,6 +48,20 @@ def stream(*, controller=Arm, scale=0.012, delay=0, stop_at=None, gap=34, loss=N
             assert protocol.parse(json.dumps(result, allow_nan=False)) == result
             return result, np.asarray(launch), measured, np.asarray(before)
     raise AssertionError("control exceeded its budget")
+
+
+def test_default_preserves_full_command_and_still_records_height_and_loss():
+    default, controls, measured, before = stream(controller=Arm, loss=(10, 4))
+    ramped, slow, _, other = stream(loss=(10, 4))
+    assert not default["ramped_lift"] and ramped["ramped_lift"]
+    assert default["lift_z_gap_mm"] == measured
+    assert default["status"] == ramped["status"] == "empty_closure"
+    assert default["transport_gap_lost"]
+    assert controls[0, 2] == pytest.approx(1.0)
+    assert np.linalg.norm(slow[0, :3]) == pytest.approx(0.1)
+    np.testing.assert_array_equal(before, other)
+    with pytest.raises(TypeError):
+        Arm(ramped_lift="false")
 
 
 @pytest.mark.parametrize("scale", [0.012, 0.025, 0.050])

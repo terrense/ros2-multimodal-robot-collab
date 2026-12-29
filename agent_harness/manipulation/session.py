@@ -59,6 +59,7 @@ class Session:
         usage=None,
         directory=None,
         turns=None,
+        ramped_lift=False,
     ):
         self.instruction = instruction
         self.remaining = horizon
@@ -72,7 +73,7 @@ class Session:
         self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
         self.backend = Stream(self.turns, self.model)
         self.observer = None
-        self.arm = Arm()
+        self.arm = Arm(ramped_lift=ramped_lift)
         self.motion = None
         self.low = None
         self.seq = 0

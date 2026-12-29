@@ -31,7 +31,10 @@ class Arm:
     EMPTY_MM = 5
     OPEN_MM = 70
 
-    def __init__(self):
+    def __init__(self, *, ramped_lift=False):
+        if type(ramped_lift) is not bool:
+            raise TypeError("ramped_lift must be a boolean")
+        self.ramped_lift = ramped_lift
         self.grip = -1
         self.yaw = 0
         self._report = {}
@@ -115,6 +118,7 @@ class Arm:
             rising = 0
             # Sample zero is closure. The next entries are measured replies.
             self._report["lift_z_gap_mm"] = []
+            self._report["ramped_lift"] = self.ramped_lift
         # Rate-limited joints may need longer on a tall approach. Permit one
         # bounded extension only while fresh samples show actual progress.
         cap = limit
@@ -193,7 +197,7 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
-            if lifting:
+            if lifting and self.ramped_lift:
                 # Bound translation by measured rise, so delayed observations
                 # cannot accelerate the launch. On a 50 mm OSC scale, request
                 # 5 mm initially and at most 12.5 mm until 30 mm above closure.
