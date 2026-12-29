@@ -1,0 +1,217 @@
+"""Persistent RUA over a synchronous RGB/arm sensor stream. No benchmark imports."""
+
+import contextvars
+import json
+import os
+import queue
+import threading
+import uuid
+from pathlib import Path
+
+import numpy as np
+
+from agent_harness.agent.budgets import TURNS
+from agent_harness.manipulation import episode, grounding, rgb
+from agent_harness.manipulation.arm import Arm
+from agent_harness.manipulation.semantic import Semantic
+
+from .model_transport import LocalModel
+
+
+class _StreamClosed(episode.End):
+    """Only the owner ending the sensor stream is a normal early exit."""
+
+
+class Stream(episode.BrokerBackend):
+    def __init__(self, turns, model):
+        super().__init__(turns)
+        self.model = model
+        self.frames = queue.Queue()
+        self.out = queue.Queue()
+
+    def read_frame(self, seq):
+        data = self.frames.get()
+        if data is None:
+            raise _StreamClosed
+        return dict(seq=seq, data=data)
+
+    def transact(self, stage, data):
+        return self.model.transact(stage, data)
+
+    def emit(self, action):
+        self.out.put(action)
+
+
+def mm(s):
+    return np.rint(1000 * np.asarray(s["pos"])).astype(int).tolist()
+
+
+class Session:
+    """One isolated history, ledger and measured actuator loop per episode."""
+
+    def __init__(
+        self,
+        instruction,
+        horizon,
+        *,
+        model=None,
+        engine=None,
+        usage=None,
+        directory=None,
+        turns=None,
+        ramped_lift=False,
+    ):
+        self.instruction = instruction
+        self.remaining = horizon
+        self.turns = int(turns if turns is not None else os.getenv("RUA_MAX_TURNS", "6"))
+        if not instruction or self.turns < 1 or self.remaining < 1:
+            raise ValueError("a public instruction and positive budgets are required")
+        self.path = Path(directory or os.environ["RUA_RUN_DIR"]) / uuid.uuid4().hex
+        self.path.mkdir(parents=True)
+        self._log_lock = threading.Lock()
+        self.model = model or LocalModel(self.log, usage)
+        self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
+        self.backend = Stream(self.turns, self.model)
+        self.observer = None
+        self.arm = Arm(ramped_lift=ramped_lift)
+        self.motion = None
+        self.low = None
+        self.seq = 0
+        self.closed = False
+        self.failed = False
+        self.thread = None
+        self.log("begin", instruction=instruction, horizon=horizon, turns=self.turns)
+
+    def log(self, event, **data):
+        # Serialize open through close across the planner and sensor threads.
+        with self._log_lock, (self.path / "events.jsonl").open("a", encoding="utf8") as stream:
+            print(json.dumps(dict(event=event, seq=self.seq, **data), allow_nan=False), file=stream)
+
+    def _run(self):
+        try:
+            result = episode.run_closed_loop(
+                self.backend, self.path / "ledger.sqlite", lambda: None
+            )
+            self.log("loop_end", reason=result.failure, receipts=len(result.receipts))
+            if result.failure != TURNS or len(result.receipts) != self.turns:
+                raise RuntimeError(f"unexpected planner termination: {result.failure}")
+        except _StreamClosed:
+            self.log("stream_closed", dispatched=len(self.backend.history))
+        except Exception as exc:
+            self.backend.out.put(exc)
+        finally:
+            self.backend.out.put(None)
+
+    def _sense(self, s):
+        data, _ = rgb.observe(s)
+        data.update(
+            instruction=self.instruction,
+            xyz_mm=mm(s),
+            remaining=self.remaining,
+            opening_mm=round(float(s["opening"]) * 1000),
+        )
+        if self.low is not None:
+            data.update(
+                execution=self.arm.receipt(),
+                stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
+            )
+        self.observer.enrich(s, data)
+        self.log(
+            "observe",
+            regions=len(data["regions"]),
+            depth_available=s.get("depth_m") is not None,
+            depth_contacts=sum("depth_contact" in r for r in data["regions"]),
+            graspable_regions=sum(bool(r.get("grasp_hypotheses")) for r in data["regions"]),
+            opening_mm=data["opening_mm"],
+            matches={
+                k: (v["status"], v.get("best_id")) for k, v in data.get("matches", {}).items()
+            },
+            identity=data.get("identity"),
+            carried=data["carried"],
+        )
+        return data
+
+    def _decide(self, s):
+        if self.observer is None:
+            phrases = self.model.phrases(self.instruction)
+            self.log("queries", phrases=phrases)
+            self.observer = grounding.Observer(self.engine, phrases)
+            context = contextvars.copy_context()
+            self.thread = threading.Thread(target=context.run, args=(self._run,), daemon=True)
+            self.thread.start()
+        data = self._sense(s)
+        self.backend.frames.put(data)
+        action = self.backend.out.get(timeout=650)
+        if isinstance(action, Exception):
+            raise action
+        if action is None:
+            raise RuntimeError("RUA terminated without an action")
+        self.observer.remember(s, data, action)
+        self.log("dispatch", action=action)
+        self.seq += 1
+        self.low = mm(s)
+        return self.arm.execute(s, action, remaining=self.remaining)
+
+    def step(self, s):
+        if self.failed:
+            raise RuntimeError("cannot resume a failed session")
+        if self.closed:
+            return None
+        try:
+            return self._step(s)
+        except Exception as error:
+            self.failed = True
+            self.log("session_error", kind=type(error).__name__)
+            raise
+
+    def _step(self, s):
+        if self.motion is not None:
+            here = mm(s)
+            if here[2] < self.low[2]:
+                self.low = here
+            try:
+                osc = self.motion.send(s)
+            except StopIteration:
+                self.log("motion", receipt=self.arm.receipt(), low_xyz_mm=self.low)
+                self.motion = None
+            else:
+                self.remaining -= 1
+                return osc
+        if self.remaining <= 0 or self.seq >= self.turns:
+            # The unchanged loop reads a post-action snapshot before deciding
+            # that it has exhausted its turn budget. Never issue an extra call.
+            final = self._sense(s)
+            if self.seq >= self.turns:
+                self.backend.frames.put(final)
+            self.close()
+            return None
+        self.motion = self._decide(s)
+        self.remaining -= 1
+        return next(self.motion)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.backend.frames.put(None)
+            if self.thread:
+                self.thread.join(timeout=4)
+                if self.thread.is_alive():
+                    raise TimeoutError("RUA did not close its tool client")
+            # Native termination may leave a control without a subsequent
+            # sensor frame. Do not advance the generator or infer its effect.
+            if self.motion is not None:
+                self.log(
+                    "motion_unverified",
+                    stage=self.arm.receipt().get("stage"),
+                    reason="no_terminal_observation",
+                )
+            pending_error = None
+            while not self.backend.out.empty():
+                failure = self.backend.out.get_nowait()
+                if isinstance(failure, Exception):
+                    pending_error = failure
+                    self.failed = True
+                    break
+            self.log("end", remaining=self.remaining, failed=self.failed)
+            if pending_error is not None:
+                raise pending_error

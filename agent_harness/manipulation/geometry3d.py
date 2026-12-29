@@ -3,7 +3,7 @@
 The work surface defines z=0. We look for horizontal surface support across
 two RGB cameras and require a distinct correlation peak. An invisible,
 untextured or ambiguous second view leaves the monocular estimate intact.
-This is a top-down approximation, not depth sensing or six-DoF planning.
+Registered depth can supply additional measured top-down contacts.
 """
 
 import math
@@ -19,6 +19,10 @@ from .vision import project
 def _wrist(s):
     # Hand camera, in the same already rotated image convention as rgb.wrist_view.
     eef = Rotation.from_quat(s["quat"]).as_matrix()
+    mount = rig.wrist_mount()
+    if mount is not None:
+        translation, rotation = mount
+        return np.asarray(s["pos"]) + eef @ translation, eef @ rotation
     eye = np.asarray(s["pos"]) + eef @ np.array([0.05, 0, -0.097])
     rotation = eef @ Rotation.from_quat([0.707, 0.707, 0, 0]).as_matrix()
     return eye, rotation
@@ -170,8 +174,14 @@ def augment(s, regions):
         raise ValueError("expected native 256-square uint8 RGB views")
     camera = _wrist(s)
     for r in regions:
-        top, count, quality = _surface(front, wrist, camera, r)
-        mode, candidates = _contacts(front, r, top, quality)
+        if r.get("depth_only"):
+            top = count = quality = 0
+            mode, candidates = "center", [r["depth_contact"]]
+        else:
+            top, count, quality = _surface(front, wrist, camera, r)
+            mode, candidates = _contacts(front, r, top, quality)
+            if quality < 45 and mode != "edge" and "depth_contact" in r:
+                candidates.insert(0, r["depth_contact"])
         valid = []
         for p in candidates:
             if not (0 <= p["u"] <= 999 and 0 <= p["v"] <= 999 and 0 <= p["height"] <= 260):
@@ -182,6 +192,8 @@ def augment(s, regions):
                 and p not in valid
             ):
                 valid.append(p)
+                if len(valid) == 3:
+                    break
         r.update(
             stereo_confidence=quality,
             stereo_matches=count,

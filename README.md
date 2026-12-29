@@ -11,6 +11,8 @@
 
 ## 从图像到动作
 
+[实时观测接口与 System 1 抓取反馈](docs/LIVE_SESSION.md) · [反馈模块的来源和许可](docs/SYSTEM1_SOURCES.md)
+
 ```mermaid
 flowchart LR
     S[双 RGB 与本体测量] --> V[区域与空间估计]
