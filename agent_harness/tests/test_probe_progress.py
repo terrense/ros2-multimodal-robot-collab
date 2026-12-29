@@ -99,3 +99,52 @@ def test_supported_delivery_does_not_bypass_release_via_raw_open():
     data["identity"]["status"] = "supported"
     data["language"]["destination"] = ""
     assert "open" in grounding.actions(request)
+
+
+@pytest.mark.parametrize("offset", [0, 8, 17])
+def test_immediate_return_uses_recent_positions_and_keeps_unvisited_axes(offset):
+    u, v = project([0, 0, 0.05], 999)
+    region = dict(id=1, u=u, v=v, z_hint_mm=50, grasp_hypotheses=[dict(u=u, v=v, height=50, yaw=0)])
+    data = dict(
+        xyz_mm=[0, 0, 200],
+        opening_mm=80,
+        remaining=400,
+        carried=False,
+        regions=[region],
+        execution=dict(skill="move", status="reached", stage="move"),
+    )
+    history = [
+        dict(
+            action=dict(skill="move", args=dict(x=-60, y=0, z=0)),
+            before=dict(xyz_mm=[x, offset, 200], opening_mm=80),
+        )
+        for x in (120, 60)
+    ]
+    request = dict(view=dict(data=data), history=history, memory=dict(failures=[]))
+    rejected = {}
+    options = grounding.actions(request, rejected=rejected)
+    assert ("move_x+" in options) == (offset > 10)
+    assert "move_x-" not in options and "move_y+" in options and "move_y-" in options
+    if offset <= 10:
+        assert rejected["move_x+"] == "recent_viewpoint"
+    data["opening_mm"] = 30
+    assert "move_x+" in grounding.actions(request)
+
+
+@pytest.mark.parametrize("delta_mm", [9, 40])
+def test_nearly_finished_transit_requires_convergence_and_stays_bounded(delta_mm):
+    arm = Arm()
+    arm._budget = 100
+    arm._report = dict(skill="grasp", steps=0, stage_steps={}, grip_changed=False)
+    stream = arm.target(frame(0.23 + delta_mm / 1000), [0, 0, 0.19], limit=20, stage="transit")
+    next(stream)
+    if delta_mm == 40:
+        with pytest.raises(_Stop, match="timeout"):
+            for tick in range(1, 21):
+                stream.send(frame(0.23 + (delta_mm - 2 * tick) / 1000))
+        assert "extended_transit" not in arm.receipt()
+    else:
+        with pytest.raises(StopIteration):
+            for tick in range(1, 26):
+                stream.send(frame(0.23 + (delta_mm - 2 * tick) / 1000))
+        assert arm.receipt()["extended_transit"]

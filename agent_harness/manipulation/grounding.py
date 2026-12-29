@@ -1,6 +1,7 @@
 """Portable sensor transforms and constrained model choices. No benchmark imports."""
 
 import json
+import math
 import re
 
 from . import compact, feedback, protocol
@@ -157,8 +158,9 @@ def actions(request, *, rejected=None):
         if rejected is not None:
             rejected["open"] = "unguarded_drop"
     # A successful relative motion can still consume every remaining decision.
-    # After two identical open-jaw probes, leave that direction out for one
-    # choice only if a feasible grasp is available. Keep the other options.
+    # Leave the repeated direction and recently visited positions out for one
+    # choice only if a feasible grasp is available. Compare measured centres,
+    # not action signs: a partial move may not have reached its setpoint.
     history = request.get("history", [])
     if (
         memory is not None
@@ -167,15 +169,19 @@ def actions(request, *, rejected=None):
         and (data.get("execution") or {}).get("status") == "reached"
         and len(allowed) >= 3
         and any(a["skill"] == "grasp" for a in allowed.values())
-        and history[-1]["action"] == history[-2]["action"]
-        and history[-1]["action"]["skill"] == "move"
+        and all(h["action"]["skill"] == "move" for h in history[-2:])
         and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     ):
+        visited = [h["before"]["xyz_mm"] for h in history[-2:] if "xyz_mm" in h["before"]]
         for key, act in list(allowed.items()):
-            if act == history[-1]["action"]:
+            if act["skill"] != "move" or len(allowed) < 3:
+                continue
+            endpoint = [p + act["args"][axis] for p, axis in zip(data["xyz_mm"], "xyz", strict=True)]
+            repeat = act == history[-1]["action"] == history[-2]["action"]
+            if repeat or any(math.dist(endpoint, old) <= 10 for old in visited):
                 del allowed[key]
                 if rejected is not None:
-                    rejected[key] = "repeated_open_probe"
+                    rejected[key] = "repeated_open_probe" if repeat else "recent_viewpoint"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:

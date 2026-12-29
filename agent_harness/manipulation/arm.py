@@ -174,11 +174,12 @@ class Arm:
                 grace += 1
                 self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
             if n == cap:
-                extend = stage == "descend" or (lifting and rising >= 3)
+                approaching = stage == "transit" and distance <= 0.030
+                extend = approaching or stage == "descend" or (lifting and rising >= 3)
                 if not extend or cap != limit or closing < 3:
                     raise _Stop("timeout")
-                cap += limit
-                self._report["extended_lift" if lifting else "extended_descent"] = True
+                cap += min(limit, 12) if approaching else limit
+                self._report["extended_" + ("descent" if stage == "descend" else stage)] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
             if stage == "descend" and not placing:
