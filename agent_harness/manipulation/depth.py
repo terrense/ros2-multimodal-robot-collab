@@ -110,3 +110,57 @@ def add_contacts(s, pairs):
             cap["depth_only"] = True
             added.append((box, cap))
     return pairs + added
+
+
+class ContactTrack:
+    """Short-lived track of one selected cap, measured in mm per sensor tick."""
+
+    @classmethod
+    def start(cls, sensors, args):
+        if sensors.get("depth_m") is None:
+            return None
+        matches = [r for _, r in _caps(sensors) if r["depth_contact"] == args]
+        return cls(matches[0]) if len(matches) == 1 else None
+
+    def __init__(self, cap):
+        self.width = cap["depth_width_mm"]
+        self.top = cap["depth_top_mm"]
+        self.yaw = cap["depth_contact"]["yaw"]
+        self.samples = [(0, *cap["xyz_mm"][:2])]
+        self.lost = False
+
+    def observe(self, tick, sensors):
+        if self.lost or tick % 3:
+            return
+        t, x, y = self.samples[-1]
+        if tick <= t or tick - t > 12 or sensors.get("depth_m") is None:
+            self.lost = True
+            return
+        near = []
+        for _, r in _caps(sensors):
+            px, py = r["xyz_mm"][:2]
+            if (
+                abs(r["depth_width_mm"] - self.width) <= 5
+                and abs(r["depth_top_mm"] - self.top) <= 4
+                and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
+                and np.hypot(px - x, py - y) <= 4 + 2 * (tick - t)
+            ):
+                near.append((tick, px, py))
+        if len(near) > 1:
+            self.lost = True
+        elif near:
+            self.samples.append(near[0])
+
+    def motion(self, tick):
+        """No extrapolation from a single displacement or a stale hover view."""
+        if self.lost or len(self.samples) < 5 or tick - self.samples[-1][0] > 6:
+            return None
+        recent = np.asarray(self.samples[-12:], dtype=float)
+        time, xy = recent[:, 0], recent[:, 1:]
+        dt = time - time.mean()
+        velocity = dt @ xy / (dt @ dt)
+        center = xy.mean(axis=0)
+        errors = np.linalg.norm(xy - center - dt[:, None] * velocity, axis=1)
+        if not 0.4 <= np.linalg.norm(velocity) <= 2 or errors.max() > 3:
+            return None
+        return center + (tick - time.mean()) * velocity, velocity

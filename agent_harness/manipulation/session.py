@@ -106,6 +106,7 @@ class Session:
         data, _ = rgb.observe(s)
         data.update(
             instruction=self.instruction,
+            depth_available=s.get("depth_m") is not None,
             xyz_mm=mm(s),
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),

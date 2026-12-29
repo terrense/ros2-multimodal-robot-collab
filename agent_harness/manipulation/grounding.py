@@ -101,26 +101,30 @@ class Observer:
 def _destination_contacts(data):
     """Protect a distinct receiving region for this observation only.
 
-    Rank both phrases independently. A missing match, ambiguous role or
-    merged crop is insufficient to suppress a grasp. Never persist image IDs.
+    Rank both phrases independently. With depth, also protect a matched
+    destination when the subject is unresolved and the pinch has no
+    independent physical support. Never persist image IDs.
     """
     phrases = data.get("language", {})
     matches = data.get("matches", {})
-    ids = []
-    for role in ("subject", "destination"):
-        match = matches.get(role, {})
-        best = match.get("best_id")
-        if not phrases.get(role) or match.get("status") != "candidate" or best is None:
-            return []
-        ids.append(best)
-    if ids[0] == ids[1] or phrases["subject"] == phrases["destination"]:
+    if not all(phrases.get(role) for role in ("subject", "destination")):
         return []
+    if phrases["subject"] == phrases["destination"]:
+        return []
+    subject = matches.get("subject", {})
+    dest = matches.get("destination", {})
     by_id = {r["id"]: r for r in data["regions"]}
-    if any(i not in by_id for i in ids):
+    receiver = by_id.get(dest.get("best_id"))
+    if dest.get("status") != "candidate" or receiver is None:
+        return []
+    contacts = receiver.get("grasp_hypotheses", [])
+    if subject.get("status") == "uncertain" and data.get("depth_available"):
+        return [p for p in contacts if p != receiver.get("depth_contact")]
+    target = by_id.get(subject.get("best_id"))
+    if subject.get("status") != "candidate" or target is None or target is receiver:
         return []
     return [
-        p for p in by_id[ids[1]].get("grasp_hypotheses", [])
-        if p not in by_id[ids[0]].get("grasp_hypotheses", [])
+        p for p in contacts if p not in target.get("grasp_hypotheses", [])
     ]
 
 

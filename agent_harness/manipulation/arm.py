@@ -38,6 +38,7 @@ class Arm:
         self.grip = -1
         self.yaw = 0
         self._report = {}
+        self._track = None
 
     def receipt(self):
         """Detached integer telemetry. 'reached' does not imply task success."""
@@ -79,6 +80,8 @@ class Arm:
         counts = self._report["stage_steps"]
         stage = self._report["stage"]
         counts[stage] = counts.get(stage, 0) + 1
+        if self._track is not None and stage in {"raise", "transit", "descend"}:
+            self._track.observe(self._report["steps"], s)
         return s
 
     @staticmethod
@@ -94,7 +97,7 @@ class Arm:
         # Conservative lower estimate for a planning hint, never a guarantee.
         return 2 + int(np.ceil(np.max(np.abs(np.subtract(start, end))) / 0.020))
 
-    def target(self, s, xyz, limit=36, *, stage="move", reserve=0, grip=None):
+    def target(self, s, xyz, limit=36, *, stage="move", reserve=0, grip=None, follow=None):
         goal = np.asarray(xyz, dtype=float)
         self._stage(s, stage, goal)
         self._check_bounds(goal)
@@ -123,6 +126,23 @@ class Arm:
         # bounded extension only while fresh samples show actual progress.
         cap = limit
         for n in range(2 * limit + 1):
+            if follow is not None:
+                # A short lead covers the final settling samples and initial
+                # finger travel. Stop extrapolating through long occlusions.
+                tick = self._report["steps"]
+                current = self._track.motion(tick)
+                if current is not None:
+                    follow = tick, *current
+                stamp, center, velocity = follow
+                predicted = center + (tick - stamp + 3) * velocity
+                correction = predicted - self._track.samples[0][1:]
+                if tick - stamp > 18 or np.linalg.norm(correction) > 95:
+                    self._report["track_expired"] = True
+                    raise _Stop("blocked")
+                goal[:2] = predicted / 1000
+                self._check_bounds(goal)
+                self._stage(s, stage, goal)
+                self._report["correction_mm"] = [*np.rint(correction).astype(int).tolist(), 0]
             if lifting:
                 z = float(s["pos"][2])
                 rising = rising + 1 if z - last_z >= 0.0003 else 0
@@ -300,6 +320,10 @@ class Arm:
         self._require(estimate)
         if grasp:
             self.yaw = a["yaw"]
+            if s.get("depth_m") is not None:
+                from .depth import ContactTrack
+
+                self._track = ContactTrack.start(s, a)
         # During a release, never issue an opening pulse on the way to the goal.
         # A fresh client may not know the active setpoint, so hold it with zero.
         transit_grip = -1 if grasp else max(0, self.grip)
@@ -310,8 +334,20 @@ class Arm:
         s = yield from self.target(
             s, hover, limit=transit_limit, stage="transit", reserve=reserve, grip=transit_grip
         )
+        follow = None
         if grasp:
-            if s.get("images"):
+            tick = self._report["steps"]
+            measured = self._track.motion(tick) if self._track is not None else None
+            if measured is not None:
+                center, velocity = measured
+                self._report["track_samples"] = len(self._track.samples)
+                self._report["velocity_um_per_tick"] = _millimetres(velocity)
+                follow = tick, center, velocity
+                # Recenter at full clearance before descending.
+                s = yield from self.target(
+                    s, hover, stage="transit", reserve=reserve, grip=transit_grip, follow=follow
+                )
+            elif s.get("images"):
                 from .rgb import refine
 
                 original = np.array([x, y, z])
@@ -330,7 +366,11 @@ class Arm:
         # A release height can coincide exactly with the transit waypoint.
         # In that case the very same target has just passed the checks above.
         if grasp or not np.array_equal(hover, goal):
-            s = yield from self.target(s, goal, stage="descend", reserve=reserve, grip=transit_grip)
+            s = yield from self.target(
+                s, goal, stage="descend", reserve=reserve, grip=transit_grip, follow=follow
+            )
+            if follow is not None:
+                x, y = goal[:2]
         if not grasp:
             yield from self._jaw(s, False, opening_steps, goal)
             return
@@ -350,6 +390,7 @@ class Arm:
         if remaining is not None and (type(remaining) is not int or remaining < 1):
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
+        self._track = None
         self._report = dict(
             skill=action["skill"],
             status="running",

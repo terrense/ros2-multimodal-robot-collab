@@ -70,6 +70,10 @@ def test_distinct_receiving_region_does_not_become_the_only_pick():
     assert "angle1_7" not in g.actions(request)
     data["matches"]["subject"]["status"] = "uncertain"
     assert "angle1_7" in g.actions(request)
+    data["depth_available"] = True
+    receiver["depth_contact"] = receiver["grasp_hypotheses"][0]
+    assert "angle1_7" not in g.actions(request)
+    assert "grasp_7" in g.actions(request)
     data["matches"]["subject"] = dict(status="candidate", best_id=7)
     assert "angle1_7" in g.actions(request)
 
