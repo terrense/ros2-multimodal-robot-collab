@@ -185,6 +185,11 @@ def actions(request, *, rejected=None):
     destination = _destination_contacts(data) if memory is not None else []
     unverified = _unverified_substitutes(data) if memory is not None else []
     spatial_pick = data.get("matches", {}).get("subject", {})
+    initial_conflict = (
+        memory is not None and not request.get("history") and not data.get("execution")
+        and data.get("carried") and not data.get("identity")
+        and 5 < data["opening_mm"] < 70
+    )
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -223,6 +228,8 @@ def actions(request, *, rejected=None):
             why = None
             if inspect and action["skill"] != "wait":
                 why = "inspect_retention"
+            elif initial_conflict and action["skill"] in {"open", "close", "release"}:
+                why = "initial_load_unverified"
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
@@ -242,6 +249,21 @@ def actions(request, *, rejected=None):
                     rejected[name] = why
                 continue
         allowed[name] = action
+    if memory is not None:
+        for region in data["regions"]:
+            if region.get("grasp_mode") != "edge":
+                continue
+            margins = {
+                key: feedback.finger_margin(a["args"])
+                for key, a in allowed.items()
+                if a["skill"] == "grasp" and key.endswith("_" + str(region["id"]))
+            }
+            if any(margin >= 0 for margin in margins.values()):
+                for key, margin in margins.items():
+                    if margin < 0:
+                        del allowed[key]
+                        if rejected is not None:
+                            rejected[key] = "finger_margin"
     if memory is not None and spatial_pick.get("spatial"):
         target = "_" + str(spatial_pick["best_id"])
         if any(k.endswith(target) and a["skill"] == "grasp" for k, a in allowed.items()):

@@ -111,7 +111,7 @@ class Arm:
         # Only arm the guard for a free move when closure was commanded and
         # the *starting* aperture is consistent with retaining something.
         gap = self._report["opening_mm"]
-        loaded_move = stage == "move" and self.grip > 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        loaded_move = stage == "move" and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
         placing = self._report["skill"] == "release" or loaded_move
         if loaded_move:
             self._report["guarded_move"] = True

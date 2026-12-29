@@ -169,6 +169,25 @@ def test_two_empty_probes_do_not_require_a_viable_pick_to_break_a_loop():
     assert "wait_for_view" not in g.actions(req)
 
 
+def test_initial_silhouette_cannot_trigger_immediate_release():
+    first = frame()
+    first["data"].update(opening_mm=38, carried=True, hand_pixels=370)
+    req = reason.public([], first, True)
+    assert {a["skill"] for a in g.actions(req).values()} == {"wait", "move"}
+    req["view"]["data"]["execution"] = dict(skill="wait", status="reached")
+    assert "release_7" in g.actions(req)
+
+
+def test_edge_choice_checks_both_fingers_if_an_alternative_exists(monkeypatch):
+    req = reason.public([], frame(), True)
+    req["view"]["data"]["regions"][0]["grasp_mode"] = "edge"
+    monkeypatch.setattr(g.feedback.rig, "locate_mm", lambda *_: [0, 365, 32])
+    rejected = {}
+    menu = g.actions(req, rejected=rejected)
+    assert rejected["rim_7"] == "finger_margin"
+    assert "rim_alt1_7" in menu
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)

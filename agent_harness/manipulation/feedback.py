@@ -1,8 +1,22 @@
 """Pure, sensor-only feedback. Also runs inside the isolated policy process."""
 
-from math import ceil, dist
+from math import ceil, cos, dist, radians, sin
 
 from . import rig
+
+
+def finger_margin(args):
+    """Minimum projected clearance from either open finger to an XY limit."""
+    xyz = rig.locate_mm(args["u"], args["v"], args["height"])
+    angle = radians(args["yaw"])
+    # Same finger strips as the depth obstruction check. This is a choice
+    # between rim alternatives, not a collision certificate or a new TCP limit.
+    c, s = abs(cos(angle)), abs(sin(angle))
+    extent = (53 * s + 10 * c, 53 * c + 10 * s)
+    return min(
+        min(x - lo, hi - x) - radius
+        for x, (lo, hi), radius in zip(xyz[:2], rig.LIMITS[:2], extent, strict=True)
+    )
 
 
 def narrow_stop(data):
