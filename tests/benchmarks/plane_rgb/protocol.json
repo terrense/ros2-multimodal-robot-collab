@@ -1,0 +1,38 @@
+{
+  "name": "synthetic-xy-unseen-v2",
+  "seed": 93057413,
+  "per_group": 60,
+  "groups": [
+    "occluded_box", "adjacent_strip", "separated_strip", "occluded_disk",
+    "majority_disk", "ellipse", "clean_box", "ambiguous_pair"
+  ],
+  "xy_tolerance_mm": 5.0,
+  "shared": {
+    "allow_circular_arc": true,
+    "target_rgb": [246, 122, 23],
+    "occluder_rgb": [45, 83, 198]
+  },
+  "variants": {
+    "default": {},
+    "cap_4mm": {"full_edge_shift_limit_m": 0.004}
+  },
+  "sha256": {
+    "plane_rgb.py": "d0c9b406b3d46a00c51568071af4db116a79169ad23dc58ce1574c1158ff6ec8",
+    "images": "86994337a59c37757c06b14978b215017fe3f05c1ab4c00d585326636ff29e17",
+    "labels": "37df935cbf5af96a11255e3c540b798ffe316bc84ddbca6f2ba54f99c87f28cb",
+    "default": "aec9fe118abf9864bfbf404856789d1af99a0f88a9215012830ea87e2a0f7998",
+    "cap_4mm": "9752eb83f5b570a4f74bea28f1a181573a5c67030bd70e9d52fb4a5ce280dfa5"
+  },
+  "expected_columns": ["n", "default", "cap_4mm", "gained", "lost"],
+  "expected": {
+    "occluded_box": [60, 41, 34, 6, 13],
+    "adjacent_strip": [60, 16, 56, 40, 0],
+    "separated_strip": [60, 20, 60, 40, 0],
+    "occluded_disk": [60, 0, 0, 0, 0],
+    "majority_disk": [60, 60, 60, 0, 0],
+    "ellipse": [60, 59, 59, 0, 0],
+    "clean_box": [60, 60, 60, 0, 0],
+    "ambiguous_pair": [60, 60, 60, 0, 0],
+    "all": [480, 316, 389, 86, 13]
+  }
+}

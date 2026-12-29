@@ -113,12 +113,15 @@ def _circular_arc(contour, origin, rays, plane_z):
     return (origin + distance * direction).tolist(), float(diameter), min(best, 36) * 10
 
 
-def _lateral_occlusion(contour, hsv, color, rays, origin, plane_z):
-    """Midpoint of the possible centre interval under one opaque lateral edge.
+def _lateral_occlusion(contour, hsv, color, rays, origin, plane_z, *, full_edge_shift_limit_m):
+    """Estimate the centre offset and its maximum residual under one lateral edge.
 
     The hidden extent is anywhere from zero to the measured width of the
     foreground strip. A bounding-box centre shifts by half the extension.
-    Use the interval midpoint, reporting its radius as residual uncertainty.
+    The interval midpoint minimizes worst-case error. A strip along a
+    complete straight side may be an adjacent object. Optionally bound the
+    shift in this ambiguous case by the caller's allowance for lateral bias.
+    Report a radius covering both endpoints even after shrinking the shift.
     This estimates position only. It does not enlarge the visible grip span.
     """
     if not np.allclose(rays[2, :2], 0, atol=1e-10):
@@ -136,6 +139,7 @@ def _lateral_occlusion(contour, hsv, color, rays, origin, plane_z):
     widths = []
     for edge, side in ((x, -1), (x + w - 1, 1)):
         spans = []
+        gaps = []
         for row in range(y, y + h):
             if not region[row, edge]:
                 continue
@@ -146,12 +150,22 @@ def _lateral_occlusion(contour, hsv, color, rays, origin, plane_z):
             gap = np.flatnonzero(~strip[start[0]:])
             if gap.size and 4 <= gap[0] <= 1.5 * w:
                 spans.append(gap[0])
+                gaps.append(start[0])
         if len(spans) >= h / 3:
-            widths.append(side * float(np.median(spans)))
+            full_edge = full_edge_shift_limit_m is not None and len(spans) >= 0.9 * h
+            if full_edge and np.median(gaps) >= 1:
+                continue
+            widths.append((side * float(np.median(spans)), full_edge))
     if len(widths) != 1:
         return None
     metres_per_pixel = (plane_z - origin[2]) / rays[2, 2] * rays[:, 0]
-    return metres_per_pixel * (widths[0] / 4)
+    width, full_edge = widths[0]
+    offset = metres_per_pixel * (width / 4)
+    radius = float(np.linalg.norm(offset))
+    if full_edge and radius > full_edge_shift_limit_m:
+        offset *= float(full_edge_shift_limit_m) / radius
+        radius = 2 * radius - float(full_edge_shift_limit_m)
+    return offset, radius
 
 
 def measure_color(
@@ -167,6 +181,7 @@ def measure_color(
     require_yaw=True,
     allow_circular_arc=False,
     occluder_rgb=None,
+    full_edge_shift_limit_m=None,
 ):
     """Measure a unique chromatic patch or closed border. Raise ValueError on ambiguity.
 
@@ -174,6 +189,10 @@ def measure_color(
     world XY, modulo pi. Set require_yaw=False to allow a square with null yaw.
     allow_circular_arc accepts a supported disk with null yaw even if an
     ordinary near-square region would require yaw. Only for solid masks.
+    With occluder_rgb, set full_edge_shift_limit_m to a nonnegative distance
+    to cap correction for a strip touching a whole side and ignore a strip
+    separated from that side. A single image cannot establish the hidden
+    extent of a fully covered edge. Partial sides retain the original rule.
     confidence is a heuristic contrast/shape/support score in [0,1], unrelated
     to probability of a successful grasp or to unobserved surface height.
     """
@@ -188,6 +207,13 @@ def measure_color(
         raise ValueError("invalid image or support threshold")
     if not 0 < hue_tolerance_deg < 90:
         raise ValueError("invalid hue tolerance")
+    if full_edge_shift_limit_m is not None and (
+        isinstance(full_edge_shift_limit_m, bool)
+        or not isinstance(full_edge_shift_limit_m, (int, float, np.integer, np.floating))
+        or not math.isfinite(full_edge_shift_limit_m)
+        or full_edge_shift_limit_m < 0
+    ):
+        raise ValueError("invalid full-edge shift limit")
     color = np.asarray(target_rgb)
     if (
         color.shape != (3,)
@@ -275,10 +301,14 @@ def measure_color(
     )
     extra = {}
     if occluder_rgb is not None and not outline and arc is None:
-        offset = _lateral_occlusion(contour, hsv, occluder_rgb, rays, origin, plane_z_m)
-        if offset is not None:
+        correction = _lateral_occlusion(
+            contour, hsv, occluder_rgb, rays, origin, plane_z_m,
+            full_edge_shift_limit_m=full_edge_shift_limit_m,
+        )
+        if correction is not None:
+            offset, radius = correction
             center = (np.asarray(center) + offset).tolist()
-            extra["occlusion_radius_m"] = float(np.linalg.norm(offset))
+            extra["occlusion_radius_m"] = radius
     return dict(
         **extra,
         center_m=center,
