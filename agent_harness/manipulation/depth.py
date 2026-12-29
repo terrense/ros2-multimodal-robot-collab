@@ -1,0 +1,112 @@
+"""Optional compact horizontal contacts from registered image-plane depth."""
+
+import cv2
+import numpy as np
+
+from . import rig
+from .vision import project
+
+
+def _points(depth):
+    if not isinstance(depth, np.ndarray) or depth.shape != (256, 256) or depth.dtype != np.float32:
+        raise ValueError("expected 256-square float32 depth in metres")
+    # OpenGL rays in the same reversed pixel convention as rig.ray. Axial
+    # depth multiplies these rays directly, without unit normalization.
+    a = (0.5 - (np.arange(256, dtype=np.float32) + 0.5) / 256) * rig.SPAN
+    x, y = np.meshgrid(a, a)
+    rays = np.stack((x, y, -np.ones_like(x)), axis=-1) @ np.asarray(rig.ROT, np.float32).T
+    good = np.isfinite(depth) & (depth > 0) & (depth < 20) & (rays[:, :, 2] < -0.01)
+    points = (np.asarray(rig.CAM, np.float32) + rays * np.where(good, depth, 0)[:, :, None]) * 1000
+    points[~good, 2] = -1000
+    return points
+
+
+def _caps(s):
+    points = _points(s["depth_m"])
+    z = np.ascontiguousarray(points[:, :, 2])
+    kernel = np.ones((3, 3), np.uint8)
+    flat = (z >= 26) & (z <= 260) & (cv2.dilate(z, kernel) - cv2.erode(z, kernel) <= 4)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(flat.astype(np.uint8))
+    for label in np.argsort(-stats[1:, 4])[:32] + 1:
+        x, y, w, h, count = map(int, stats[label])
+        if count < 20 or min(w, h) < 3 or min(x, y) < 5 or x + w > 251 or y + h > 251:
+            continue
+        roi = np.s_[y - 5 : y + h + 5, x - 5 : x + w + 5]
+        core = labels[roi] == label
+        heights = z[roi]
+        top = round(float(np.median(heights[core])))
+        if np.ptp(heights[core]) > 7:
+            continue
+        # Recover the boundary removed by the flatness test. Require visible
+        # surrounding support, and reject a cut through a higher occluder.
+        mask = cv2.dilate(core.astype(np.uint8), kernel).astype(bool) & (abs(heights - top) <= 4)
+        rim = cv2.dilate(mask.astype(np.uint8), kernel, iterations=4).astype(bool) & ~mask
+        border = heights[rim]
+        if (
+            np.mean(abs(border) <= 15) < 0.18
+            or np.mean(border > top + 6) > 0.05
+            or np.mean(border == -1000) > 0.12
+        ):
+            continue
+        xy = np.ascontiguousarray(points[roi][mask, :2])
+        center, (a, b), angle = cv2.minAreaRect(xy)
+        short, long = sorted((a, b))
+        if not (12 <= short <= 70 and long <= 155 and long <= 5 * short):
+            continue
+        if cv2.contourArea(cv2.convexHull(xy)) < 0.65 * short * long:
+            continue
+        # A rim or hole has no measured material at its proposed centre.
+        if np.min(np.linalg.norm(xy - center, axis=1)) > 0.23 * short:
+            continue
+        if np.linalg.norm(np.r_[center, top] - 1000 * np.asarray(s["pos"])) < 55:
+            continue
+        yaw = (round(angle) + (90 if b > a else 0) + 90) % 180 - 90
+        height = max(21, top - min(18, top // 2))
+        u, v = project([center[0] / 1000, center[1] / 1000, height / 1000], 999)
+        if not (0 <= u <= 999 and 0 <= v <= 999):
+            continue
+        xyz = rig.locate_mm(u, v, height)
+        if not all(lo <= n <= hi for n, (lo, hi) in zip(xyz, rig.LIMITS, strict=True)):
+            continue
+        contact = dict(u=u, v=v, height=height, yaw=yaw)
+        box = ((x - 1) * 3, (y - 1) * 3, (w + 2) * 3, (h + 2) * 3, False)
+        yield (
+            box,
+            dict(
+                u=u,
+                v=v,
+                width_px=box[2],
+                height_px=box[3],
+                width_mm=round(short),
+                xyz_mm=xyz,
+                z_hint_mm=height,
+                kind="elongated" if long > 1.75 * short else "compact",
+                split=False,
+                depth_top_mm=top,
+                depth_width_mm=round(short),
+                depth_contact=contact,
+            ),
+        )
+
+
+def add_contacts(s, pairs):
+    """Keep RGB identities stable. Attach only unambiguous overlapping contacts."""
+    added = []
+    for box, cap in _caps(s):
+        u, v = cap["u"] * 768 / 999, cap["v"] * 768 / 999
+        matches = [
+            r
+            for (x, y, w, h, _), r in pairs
+            if abs(u - x - w / 2) < 0.4 * w
+            and abs(v - y - h / 2) < 0.4 * h
+            and not r.get("center_span_exceeds_jaw")
+            and not r.get("surface")
+        ]
+        if len(matches) == 1 and "depth_contact" not in matches[0]:
+            matches[0].update(
+                {k: cap[k] for k in ("depth_top_mm", "depth_width_mm", "depth_contact")}
+            )
+        elif len(added) < 4:
+            cap["depth_only"] = True
+            added.append((box, cap))
+    return pairs + added

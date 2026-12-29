@@ -116,6 +116,9 @@ class Session:
         self.log(
             "observe",
             regions=len(data["regions"]),
+            depth_available=s.get("depth_m") is not None,
+            depth_contacts=sum("depth_contact" in r for r in data["regions"]),
+            graspable_regions=sum(bool(r.get("grasp_hypotheses")) for r in data["regions"]),
             opening_mm=data["opening_mm"],
             matches={
                 k: (v["status"], v.get("best_id")) for k, v in data.get("matches", {}).items()

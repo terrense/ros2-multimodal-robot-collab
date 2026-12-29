@@ -181,6 +181,10 @@ def observe(s):
     from .affordances import proposals
 
     pairs = proposals(np.asarray(raw_base), pairs, geometry)
+    if s.get("depth_m") is not None:
+        from .depth import add_contacts
+
+        pairs = add_contacts(s, pairs)
     base, near = Image.fromarray(rgb), Image.fromarray(eye)
     marked = raw_base.copy()
     pen = ImageDraw.Draw(marked)
