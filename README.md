@@ -5,7 +5,7 @@
 
 从两路相机和机械臂自身反馈出发，让模型选择技能，依据执行回执和新观测决定是否重试。项目关注决策、工具调用、恢复记忆与验证。主线不包含仿真世界、测试题、模型权重或预录动作。
 
-[方法对照](docs/COMPARISON.md) · [操作接口](agent_harness/manipulation/README.md) · [CI 复盘](docs/CI_REVIEW.md) · [独立评测仓库](https://github.com/terrense/rua-crossbench/tree/codex/diagnose-libero) · [旧版完整归档](https://github.com/terrense/ros2-multimodal-robot-collab/tree/archive/pre-core-20261228)
+[改动与验收](docs/HARNESS_PROGRESS.md) · [OpenRUA 源码审计](docs/OPENRUA_AUDIT.md) · [Uni Robot Agent 源码审计](docs/UNI_AUDIT.md) · [三方对照](docs/COMPARISON.md) · [操作接口](agent_harness/manipulation/README.md) · [CI 复盘](docs/CI_REVIEW.md) · [独立评测仓库](https://github.com/terrense/rua-crossbench/tree/codex/diagnose-libero) · [旧版完整归档](https://github.com/terrense/ros2-multimodal-robot-collab/tree/archive/pre-core-20261228)
 
 ## 从图像到动作
 
@@ -31,6 +31,17 @@ flowchart LR
 | 双视角定位 | [geometry3d.py](agent_harness/manipulation/geometry3d.py) | 已知相机和腕部外参下搜索同一可见区域。纹理、遮挡或视野不满足要求时保留单视角估计。 |
 | 抓取姿态 | [geometry3d.py](agent_harness/manipulation/geometry3d.py) · [arm.py](agent_harness/manipulation/arm.py) | 对宽物体生成夹边点，对细长物体估计主轴。每个区域最多三种顶抓候选，执行时检查预算和末端误差。 |
 | 持物核验 | [grounding.py](agent_harness/manipulation/grounding.py) · [recovery.py](agent_harness/manipulation/recovery.py) | 对照动作前的候选、原处变化、腕图与手下外观。匹配只能支持持物连续性，不能保证抓对了指定类别。 |
+
+## 已有环境的离线预检
+
+在本库根目录选择公开相机配置。将示例权重目录换成本机的已有路径。未配置 CLIP 时可省略第二条命令。
+
+```powershell
+python -B -m agent_harness.scripts.inspect_station --profile suite_table
+python -B -m agent_harness.scripts.inspect_station --profile floor --weights D:/RUA/models/vision
+```
+
+检查结果包含传感器与动作约定、依赖导入、可选 CPU 后端及权重校验。工具不发控制指令。现场标定、模型推理、隔离和安全仍需独立验证。详见 [执行链路与验收证据](docs/HARNESS_PROGRESS.md)。
 
 ## 本地安装
 
@@ -68,7 +79,7 @@ def inspect(raw_sensors, phrase, profile, weights):
 ### 如何审查一次动作
 
 1. 对照本轮的区域图和候选，查看位置、姿态、夹爪开度及视觉匹配。宽物体使用 `rim_N` 和边缘备选。编号只在该帧有效。
-2. 对比模型提出的两个动作与实际参与比较的动作。若视觉检索给出的高置信候选没有进入提案，可追加一项。执行选择仍由模型给出，允许拒绝视觉首选。
+2. 对比模型提出的两个动作与实际参与比较的动作。当前帧的视觉匹配、上一帧残留的实测闭爪位置或预算不足时的重新观测可以占用第三个比较名额。执行选择仍由模型给出，允许拒绝视觉首选。
 3. 看控制回执是否到位，再用新观测复核。运送指令受阻且开度仍处于中间区间时，保留持物参照，防止下一次接近自动张爪。外观相似只能支持与原抓取区域的连续性。
 4. 查看是否有本局恢复记忆写入和后续召回。未确认持物、不满足局部重试条件时，记忆条数可以为零。评测器另行检查任务终局。
 

@@ -66,6 +66,8 @@ jobs:
           from agent_harness.manipulation import arm, geometry3d, recovery, rgb, semantic
           assert "CPUExecutionProvider" in onnxruntime.get_available_providers()
           PY
+      - name: Inspect the public station contract without weights or credentials
+        run: python -B -m agent_harness.scripts.inspect_station --profile suite_table
       - name: Run contracts, runtime, manipulation, and CLI regression tests
         run: |
           python -m pytest agent_harness/tests tests -ra --strict-markers --junitxml=core-results.xml
