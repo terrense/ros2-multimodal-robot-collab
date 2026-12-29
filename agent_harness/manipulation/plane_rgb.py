@@ -113,6 +113,47 @@ def _circular_arc(contour, origin, rays, plane_z):
     return (origin + distance * direction).tolist(), float(diameter), min(best, 36) * 10
 
 
+def _lateral_occlusion(contour, hsv, color, rays, origin, plane_z):
+    """Midpoint of the possible centre interval under one opaque lateral edge.
+
+    The hidden extent is anywhere from zero to the measured width of the
+    foreground strip. A bounding-box centre shifts by half the extension.
+    Use the interval midpoint, reporting its radius as residual uncertainty.
+    This estimates position only. It does not enlarge the visible grip span.
+    """
+    if not np.allclose(rays[2, :2], 0, atol=1e-10):
+        return None
+    ref = cv2.cvtColor(np.uint8([[color]]), cv2.COLOR_RGB2HSV)[0, 0]
+    if ref[1] < 100:
+        raise ValueError("occluder must have a chromatic reference")
+    d = np.abs(hsv[:, :, 0].astype(np.int16) - int(ref[0]))
+    foreground = (np.minimum(d, 180 - d) <= 15) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 40)
+    x, y, w, h = cv2.boundingRect(contour)
+    if min(w, h) < 10 or max(w, h) > 2 * min(w, h):
+        return None
+    region = np.zeros(hsv.shape[:2], np.uint8)
+    cv2.drawContours(region, [contour], 0, 1, -1)
+    widths = []
+    for edge, side in ((x, -1), (x + w - 1, 1)):
+        spans = []
+        for row in range(y, y + h):
+            if not region[row, edge]:
+                continue
+            strip = foreground[row, edge + side::side]
+            start = np.flatnonzero(strip[:3])
+            if not start.size:
+                continue
+            gap = np.flatnonzero(~strip[start[0]:])
+            if gap.size and 4 <= gap[0] <= 1.5 * w:
+                spans.append(gap[0])
+        if len(spans) >= h / 3:
+            widths.append(side * float(np.median(spans)))
+    if len(widths) != 1:
+        return None
+    metres_per_pixel = (plane_z - origin[2]) / rays[2, 2] * rays[:, 0]
+    return metres_per_pixel * (widths[0] / 4)
+
+
 def measure_color(
     rgb,
     K,
@@ -125,6 +166,7 @@ def measure_color(
     outline=False,
     require_yaw=True,
     allow_circular_arc=False,
+    occluder_rgb=None,
 ):
     """Measure a unique chromatic patch or closed border. Raise ValueError on ambiguity.
 
@@ -231,7 +273,14 @@ def measure_color(
         * (1.0 - hue_error / hue_tolerance_deg)
         * min(1.0, pixels / (2 * min_pixels))
     )
+    extra = {}
+    if occluder_rgb is not None and not outline and arc is None:
+        offset = _lateral_occlusion(contour, hsv, occluder_rgb, rays, origin, plane_z_m)
+        if offset is not None:
+            center = (np.asarray(center) + offset).tolist()
+            extra["occlusion_radius_m"] = float(np.linalg.norm(offset))
     return dict(
+        **extra,
         center_m=center,
         size_m=[length, width],
         yaw_rad=yaw,
