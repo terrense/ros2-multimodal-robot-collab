@@ -95,6 +95,12 @@ class Guards(unittest.TestCase):
         self.assertFalse(recovery.export_bank(prefix, frame(2)))
         prefix[0].update(action=ar, options=[ar])
         self.assertTrue(recovery.export_bank(prefix, frame(2)))
+        missed["data"]["execution"] = dict(status="insufficient_budget", stage="guard")
+        report = recovery.prepare(prefix[:1], missed)
+        self.assertFalse(report["suspect"])
+        self.assertFalse(report["failures"])
+        self.assertFalse(report["recalled"])
+        self.assertFalse(recovery.export_bank(prefix, frame(2)))
 
     def test_uncertain_load_is_not_a_recovery(self):
         prev = frame(0)

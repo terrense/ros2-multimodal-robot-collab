@@ -19,6 +19,21 @@ def public(history, frame, rua):
     result = dict(view=frame, history=past)
     if rua:
         result["memory"] = recovery.prepare(history, frame)
+        # Retain only public evidence for the particular region addressed.
+        # A new number at the same image location cannot inherit this rank.
+        if history and history[-1]["action"]["skill"] == "grasp":
+            prev = history[-1]["frame"]["data"]
+            match = prev.get("matches", {}).get("subject", {})
+            if match.get("status") == "candidate":
+                for region in prev["regions"]:
+                    if (
+                        region.get("id") == match.get("best_id")
+                        and history[-1]["action"]["args"] in region.get("grasp_hypotheses", [])
+                    ):
+                        past[-1]["prior_match"] = dict(
+                            region=region["id"], margin_milli=match["margin_milli"]
+                        )
+                        break
         if history:
             previous = history[-1]["action"]["skill"]
             streak = 0

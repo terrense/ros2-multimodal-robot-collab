@@ -5,6 +5,19 @@ from math import ceil, dist
 from . import rig
 
 
+def outside(data, act):
+    """Reject definite endpoint violations. The controller rechecks unrounded poses."""
+    skill, a = act["skill"], act["args"]
+    if skill == "move":
+        goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
+    elif skill in ("grasp", "release"):
+        goal = rig.locate_mm(a["u"], a["v"], a["height"])
+        goal[2] = max(21, goal[2]) if skill == "grasp" else goal[2] + a["clearance"]
+    else:
+        return False
+    return any(p < lo or p > hi for p, (lo, hi) in zip(goal, rig.LIMITS, strict=True))
+
+
 def lower_bound(data, act):
     """Round down the controller's preflight requirement under mm uncertainty.
 
@@ -70,7 +83,7 @@ def footprint(request):
     prev = request["history"][-1]["action"]
     if prev["skill"] != "grasp" or "target_mm" not in m or dist(m["target_mm"], d["xyz_mm"]) > 12:
         return None
-    xyz = m["target_mm"]
+    xyz = d["xyz_mm"]
     delta = [v / 1000 - o for v, o in zip(xyz, rig.CAM, strict=True)]
     a, b, c = [
         sum(x * y for x, y in zip(delta, col, strict=True)) for col in zip(*rig.ROT, strict=True)

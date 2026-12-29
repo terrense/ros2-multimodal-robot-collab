@@ -105,3 +105,19 @@ def test_wrist_correction_requires_clear_horizontal_motion(monkeypatch, offset, 
         assert arm.receipt()["status"] == "blocked"
         return
     pytest.fail("unbounded transit")
+
+
+def test_fast_crossing_cannot_open_and_level_release_has_one_waypoint():
+    arm = Arm()
+    arm.grip = 1
+    action = pixel_action("release", [0.0, 0.0, 0.14])
+    q = action["args"]
+    q["clearance"] = 100
+    x, y, _ = rig.locate(q["u"], q["v"], q["height"])
+    goal = np.array([x, y, 0.24])
+    motion = arm.execute(sample(goal - [0.004, 0, 0]), action, remaining=60)
+    assert next(motion)[6] == 1
+    assert motion.send(sample(goal + [0.004, 0, 0]))[6] == 1
+    assert arm.receipt()["stage"] == "transit"
+    assert motion.send(sample(goal + [0.003, 0, 0]))[6] == -1
+    assert arm.receipt()["stage"] == "open"

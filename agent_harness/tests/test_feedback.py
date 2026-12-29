@@ -105,25 +105,26 @@ def test_previous_site_requires_fresh_readings():
     choice = grounding.actions(req)["grasp_8"]
     req["history"] = [dict(before=dict(xyz_mm=[38, 49, 247], opening_mm=78), action=choice)]
     d.update(
-        xyz_mm=[12, 31, 42],
+        xyz_mm=[15, 35, 43],
         execution=dict(
             skill="grasp",
             stage="close",
             status="close_unconfirmed",
             target_mm=[11, 30, 42],
-            error_mm=[-1, -1, 0],
+            error_mm=[-4, -5, -1],
             steps=45,
         ),
     )
     a = feedback.footprint(req)
     assert a and a["skill"] == "grasp"
     assert (
-        np.linalg.norm(np.array(rig.locate_mm(a["args"]["u"], a["args"]["v"], 42)) - [11, 30, 42])
+        np.linalg.norm(np.array(rig.locate_mm(a["args"]["u"], a["args"]["v"], 43)) - [15, 35, 43])
         < 2
     )
     report = grounding.prepare("proposal", req)[1]["last_motion"]
     assert report["phase"] == "close" and report["jaw_delta_mm"] == 1
-    assert report["residual_mm"] == [-1, -1, 0]
+    assert report["residual_mm"] == [-4, -5, -1]
+    assert a["args"]["height"] == 43
     d["xyz_mm"][1] += 34
     assert feedback.footprint(req) is None
 
@@ -149,3 +150,48 @@ def test_budget_never_exceeds_controller_preflight():
             )
             d = dict(xyz_mm=np.rint(start * 1000).astype(int).tolist())
             assert feedback.lower_bound(d, command) <= arm.receipt()["estimated_steps"]
+
+
+def test_workspace_veto_is_a_guard_not_a_waypoint():
+    req = _request()
+    d = req["view"]["data"]
+    d["xyz_mm"] = [-300, 0, 205]
+    assert "move_x-" in grounding.actions(req)
+    d["xyz_mm"][0] -= 1
+    excluded = {}
+    menu = grounding.actions(req, rejected=excluded)
+    assert excluded["move_x-"] == "outside_workspace"
+    assert "move_x-" not in menu and "move_x+" in menu
+    release = dict(skill="release", args=dict(u=500, v=500, height=120, clearance=300))
+    assert feedback.outside(d, release)
+
+
+def test_occlusion_preserves_a_single_alternative_with_no_forced_pick():
+    before = _request()["view"]
+    d = before["data"]
+    d["matches"] = dict(subject=dict(best_id=8, margin_milli=24, status="candidate", ranking=[]))
+    act = grounding.actions(_request())["grasp_8"]
+    now = _request()["view"]
+    now["seq"] = 1
+    state = now["data"]
+    state.update(
+        xyz_mm=[18, 9, 40],
+        execution=dict(
+            stage="close", status="close_unconfirmed", skill="grasp", target_mm=[16, 9, 40]
+        ),
+        matches=dict(subject=dict(best_id=8, margin_milli=14, status="candidate", ranking=[])),
+    )
+    req = reason.public([dict(action=act, options=[act], frame=before)], now, True)
+    menu = grounding.actions(req)
+    assert grounding.visual_option(req, menu) == "grasp_previous_site"
+    two = '{"first":"grasp_8","second":"move_z+"}'
+    opts = json.loads(grounding.expand("proposal", req, two))["options"]
+    assert opts == [act, menu["move_z+"], menu["grasp_previous_site"]]
+    req["proposed"] = opts
+    pick = json.loads(grounding.expand("selection", req, '{"first":"move_z+"}'))
+    assert pick["selected"] == 1
+    state["regions"][0]["prior_region"] = 8
+    assert grounding.visual_option(req, menu) == "grasp_8"
+    state["regions"][0].pop("prior_region")
+    state["matches"]["subject"]["margin_milli"] = 31
+    assert grounding.visual_option(req, menu) == "grasp_8"

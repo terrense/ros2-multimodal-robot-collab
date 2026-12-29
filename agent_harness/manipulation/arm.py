@@ -88,6 +88,10 @@ class Arm:
         goal = np.asarray(xyz, dtype=float)
         self._stage(s, stage, goal)
         self._check_bounds(goal)
+        # Slow down on final approach with a possible payload. Two samples
+        # inside tolerance can still reflect a fast crossing, not a hold.
+        placing = self._report["skill"] == "release"
+        previous_pos = None
         stable = 0
         best, stale = np.inf, 0
         previous, closing, grace = None, 0, 0
@@ -107,6 +111,10 @@ class Arm:
                 and abs(dp[2]) <= self.Z_TOL
                 and angle <= self.ROT_TOL
             )
+            if placing:
+                if previous_pos is not None and np.linalg.norm(s["pos"] - previous_pos) > 0.003:
+                    stable = 0
+                previous_pos = np.asarray(s["pos"]).copy()
             stable = stable + 1 if near else 0
             if stable >= 2:
                 return s
@@ -137,7 +145,7 @@ class Arm:
                 raise _Stop("timeout")
             self._require(1 + reserve)
             cmd = np.r_[
-                np.clip(dp * 36, -1, 1),
+                np.clip(dp * (18 if placing else 36), -1, 1),
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
@@ -242,7 +250,12 @@ class Arm:
                     )
             if self._report["opening_mm"] < 70:
                 raise _Stop("open_unconfirmed")
-        s = yield from self.target(s, goal, stage="descend", reserve=reserve, grip=transit_grip)
+        # A release height can coincide exactly with the transit waypoint.
+        # In that case the very same target has just passed the checks above.
+        if grasp or not np.array_equal(hover, goal):
+            s = yield from self.target(
+                s, goal, stage="descend", reserve=reserve, grip=transit_grip
+            )
         if not grasp:
             yield from self._jaw(s, False, opening_steps, goal)
             return

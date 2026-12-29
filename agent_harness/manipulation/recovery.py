@@ -461,7 +461,11 @@ def _replay(history, frame):
         options = _options(row["options"])
         action = _options([row["action"]])[0]
         _check(action in options)
-        recent = evidence[-1] if evidence and evidence[-1]["suspect"] else None
+        recent = (
+            evidence[-1]
+            if evidence and evidence[-1]["suspect"] and not old.get("preflight_only")
+            else None
+        )
         # Only a recovery after a measured anomaly can become a positive record.
         event = None
         if recent and _local_retry(observations[i - 1], old, recent, action):
@@ -475,7 +479,7 @@ def _replay(history, frame):
         if item["hold_supported"] and bank.learn(records, event, action, {"held": True}):
             accepted.append(i)
     current = observations[-1]
-    suspect = bool(evidence and evidence[-1]["suspect"])
+    suspect = bool(evidence and evidence[-1]["suspect"] and not current.get("preflight_only"))
     key = _context(current, evidence[-1] if suspect else None)
     recalled = _recall(records, key)
     report = dict(

@@ -130,6 +130,8 @@ def actions(request, *, rejected=None):
                 why = "possible_load"
             elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 why = "no_load_signal"
+            elif feedback.outside(data, action):
+                why = "outside_workspace"
             elif feedback.lower_bound(data, action) > data["remaining"]:
                 why = "below_controller_minimum"
             elif compact.suppress(action, data, memory["failures"]):
@@ -170,7 +172,13 @@ def visual_option(request, choices):
             if action["skill"] == skill and key.endswith("_" + str(match["best_id"])):
                 candidates.append((match["margin_milli"], key))
                 break
-    return max(candidates)[1] if candidates else None
+    if "grasp_previous_site" in choices:
+        last = request["history"][-1].get("prior_match")
+        if last and not any(r.get("prior_region") == last["region"] for r in d["regions"]):
+            # A single-frame occlusion can invalidate the current best match.
+            # Compete on the same score margin. Never replace either proposal.
+            candidates.append((last["margin_milli"], "grasp_previous_site"))
+    return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
 
 def prepare(stage, request):
@@ -194,6 +202,8 @@ def prepare(stage, request):
             context["unmatched_region_numbers"] = changed
         if "grasp_previous_site" in choices:
             context["grasp_previous_site"] = "measured closure point, current occupancy unknown"
+            if previous := request["history"][-1].get("prior_match"):
+                context["previous_frame_subject_match"] = previous
         context["visible_phrases"] = data.get("language", {})
         context["CLIP_region_ranking"] = evidence
         tip = visual_option(request, choices)
