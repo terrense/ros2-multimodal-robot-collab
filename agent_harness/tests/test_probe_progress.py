@@ -94,6 +94,11 @@ def test_supported_delivery_does_not_bypass_release_via_raw_open():
     choices = grounding.actions(request, rejected=rejected)
     assert "release_1" in choices and "open" not in choices and "wait" in choices
     assert rejected["open"] == "unguarded_drop"
+    data["carried"] = False
+    assert "open" not in grounding.actions(request)
+    data["opening_mm"] = 5
+    assert "open" in grounding.actions(request)
+    data["opening_mm"] = 24
     data["identity"]["status"] = "mismatch"
     assert "open" in grounding.actions(request)
     data["identity"]["status"] = "supported"

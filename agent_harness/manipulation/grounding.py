@@ -142,16 +142,16 @@ def actions(request, *, rejected=None):
                     rejected[name] = why
                 continue
         allowed[name] = action
-    # For a visually supported load with an intended destination, a raw open
-    # bypasses the measured release approach. Retain inspection and every
-    # feasible release. Leave stand-alone jaw commands and mismatches alone.
+    # A matching lifted appearance plus a mid-gap is enough to guard against
+    # dropping, even if a concurrent silhouette test is inconclusive. Avoid
+    # upgrading uncertain identity or awarding a successful hold.
     if (
         memory is not None
         and "open" in allowed
         and len(allowed) >= 3
         and data.get("language", {}).get("destination")
         and (data.get("identity") or {}).get("status") == "supported"
-        and compact.hold_state(data) == "supported"
+        and 5 < data["opening_mm"] < 70
         and any(a["skill"] == "release" for a in allowed.values())
     ):
         del allowed["open"]
