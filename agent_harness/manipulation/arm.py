@@ -109,11 +109,25 @@ class Arm:
         stable = 0
         best, stale = np.inf, 0
         previous, closing, grace = None, 0, 0
+        lifting = stage == "lift"
+        if lifting:
+            start_z = last_z = float(s["pos"][2])
+            rising = 0
+            # Sample zero is closure. The next entries are measured replies.
+            self._report["lift_z_gap_mm"] = []
         # Rate-limited joints may need longer on a tall approach. Permit one
         # bounded extension only while fresh samples show actual progress.
         cap = limit
         for n in range(2 * limit + 1):
-            if placing or stage == "lift":
+            if lifting:
+                z = float(s["pos"][2])
+                rising = rising + 1 if z - last_z >= 0.0003 else 0
+                last_z = z
+                if n <= 24:
+                    self._report["lift_z_gap_mm"].append(
+                        [self._report["actual_mm"][2], self._report["opening_mm"]]
+                    )
+            if placing or lifting:
                 # A transient loss can disappear by the endpoint. Preserve the
                 # first contradictory measurement and stop before the next tick.
                 gap = self._report["opening_mm"]
@@ -160,10 +174,11 @@ class Arm:
                 grace += 1
                 self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
             if n == cap:
-                if stage != "descend" or cap != limit or closing < 3:
+                extend = stage == "descend" or (lifting and rising >= 3)
+                if not extend or cap != limit or closing < 3:
                     raise _Stop("timeout")
                 cap += limit
-                self._report["extended_descent"] = True
+                self._report["extended_lift" if lifting else "extended_descent"] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
             if stage == "descend" and not placing:
@@ -177,6 +192,15 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
+            if lifting:
+                # Bound translation by measured rise, so delayed observations
+                # cannot accelerate the launch. On a 50 mm OSC scale, request
+                # 5 mm initially and at most 12.5 mm until 30 mm above closure.
+                rise = max(0.0, z - start_z)
+                ceiling = min(1.0, 0.10 + 5 * rise + 12 * max(0.0, rise - 0.030))
+                norm = np.linalg.norm(cmd[:3])
+                if norm > ceiling:
+                    cmd[:3] *= ceiling / norm
             s = yield from self._send(cmd)
 
     def keep(self, s, n, *, grip=None):
