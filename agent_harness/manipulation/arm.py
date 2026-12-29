@@ -21,7 +21,7 @@ def _millimetres(x):
 class Arm:
     # Finger-pad-scale tolerances, relative to the working surface. A low
     # requested centre is raised to leave clearance for the fingertips.
-    XY_TOL = 0.005
+    XY_TOL = rig.XY_TOL_MM / 1000
     Z_TOL = 0.006
     ROT_TOL = 0.06
     MIN_GRASP_Z = 0.021
@@ -30,6 +30,7 @@ class Arm:
     REPOSITION_XY = 0.010
     EMPTY_MM = 5
     OPEN_MM = 70
+    CLOSE_SETTLE_STEPS = 5
 
     def __init__(self, *, ramped_lift=False):
         if type(ramped_lift) is not bool:
@@ -252,7 +253,26 @@ class Arm:
             samples_mm=[],
         )
         self._report["jaw"] = jaw
-        for _ in range(n):
+
+        def closing_fast():
+            samples = jaw["samples_mm"]
+            return (
+                len(samples) >= 3
+                and samples[-3] >= samples[-2] >= samples[-1]
+                and samples[-3] - samples[-1] > jaw["tolerance_mm"]
+                and self.EMPTY_MM < samples[-1] < self.OPEN_MM
+            )
+
+        # A fixed number of finger commands can expire while the pads are
+        # still travelling. Never launch a grasp from a rapidly closing jaw.
+        picking = close and goal is not None
+        extra = self.CLOSE_SETTLE_STEPS if picking else 0
+        for tick in range(n + extra):
+            if tick >= n:
+                if not closing_fast():
+                    break
+                self._require(1 + self._travel_steps(s["pos"][2], max(0.225, goal[2] + 0.13)))
+                jaw["settle_steps"] = tick - n + 1
             s = yield from self.keep(s, 1, grip=1 if close else -1)
             gap = max(0.0, float(s["opening"]))
             measured = gap if close else min(gap, tracker.target_m)
@@ -262,7 +282,7 @@ class Arm:
         # A plateau above zero may reflect contact or an obstruction. The
         # tracking tolerance never overrides the skill's original aperture gate.
         opening = self._report["opening_mm"]
-        if close and opening >= self.OPEN_MM:
+        if close and (opening >= self.OPEN_MM or (picking and closing_fast())):
             raise _Stop("close_unconfirmed")
         if not close and opening < self.OPEN_MM:
             raise _Stop("open_unconfirmed")

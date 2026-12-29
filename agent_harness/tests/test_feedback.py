@@ -152,6 +152,15 @@ def test_budget_never_exceeds_controller_preflight():
             assert feedback.lower_bound(d, command) <= arm.receipt()["estimated_steps"]
 
 
+def test_grasp_acceptance_disk_stays_inside_bounds(monkeypatch):
+    lower = feedback.rig.LIMITS[0][0]
+    cmd = dict(skill="grasp", args=dict(u=400, v=500, height=30))
+    monkeypatch.setattr(feedback.rig, "locate_mm", lambda *_: [lower + 4, 0, 30])
+    assert feedback.outside({}, cmd)
+    monkeypatch.setattr(feedback.rig, "locate_mm", lambda *_: [lower + 5, 0, 30])
+    assert not feedback.outside({}, cmd)
+
+
 def test_workspace_veto_is_a_guard_not_a_waypoint():
     req = _request()
     d = req["view"]["data"]

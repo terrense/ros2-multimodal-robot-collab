@@ -103,6 +103,28 @@ def test_ambiguous_gap_is_resolved_by_execution_phase(phase, cause):
         assert "rise_before_gap_loss_mm" not in report
 
 
+@pytest.mark.parametrize("gap", [1, 5])
+def test_narrow_guarded_move_does_not_certify_a_drop(gap):
+    start, end = frame(), frame()
+    start["data"].update(opening_mm=8, hand_pixels=350, carried=True)
+    act = g.actions(reason.public([], start, True))["move_x+"]
+    end["seq"] = 1
+    end["data"].update(
+        opening_mm=gap, carried=True, hand_pixels=350,
+        execution=dict(skill="move", stage="move", status="empty_closure",
+                       guarded_move=True, transport_gap_lost=True, opening_mm=gap),
+    )
+    prefix = [dict(frame=start, action=act, options=[act])]
+    request = reason.public(prefix, end, True)
+    assert request["memory"]["failures"][-1]["suspect"] == "transport_gap_unverified"
+    assert not request["memory"]["accepted"]
+    assert g.compact.hold_state(end["data"]) == "uncertain"
+    assert g.feedback.explain(request)["retention"] == "uncertain"
+    assert set(g.actions(request)) == {"observe", "wait"}
+    end["data"]["execution"]["guarded_move"] = False
+    assert not g.feedback.narrow_stop(end["data"])
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)

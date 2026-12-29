@@ -19,8 +19,16 @@ This distinction follows [OpenRUA’s staged grasp verification](https://github.
 
 Fixed-rate sensor feedback is assumed. Sudden reversals, clutter with identical profiles, bad camera calibration and side grasps remain limitations. RGB-only adapters do not run the depth tracker. A selected grasp still needs independent identity and hold verification. A depth fit cannot read an object label.
 
+## Closure and residual loads
+
+Before proposing a grasp the public menu checks that the whole lateral acceptance disk fits inside the workspace. This reduces sensitivity to small edge errors. It does not assert collision clearance.
+
+For a grasp the controller first sends its usual 13 closing commands. A measured gap in the load band still shrinking monotonically by more than the tracker tolerance over the last three samples delays launch by up to five stationary closing ticks. Each tick requires room for the nominal lift. A persistently shrinking gap aborts the launch. An empty gap, a standalone close and an opening request keep their original gates. A plateau is only a reason to try the lift.
+
+After launch, a guarded move or placement stopping at a residual 1–5 mm gap records `transport_gap_unverified` in recovery. The actuator stops on the very first contradictory measurement. Neither loss nor retention is established. If appearance or silhouette evidence conflicts and two or more ticks remain, the grounded planner can select a one-tick or longer stationary inspection. The following observation must supply fresh evidence. No drop, grasp success or positive memory write is inferred.
+
 ## Joint-limited motion
 
 The optional `ik.joint_target` allocator accepts a geometric Jacobian and joint limits from an adapter. It linearizes at the measured joints and enforces the slew window around the preceding command. When the nominal damped least-squares solution is infeasible, it solves the bounded problem over all available joints. The 0.20 radian scale controls the nominal step. Actual per-axis bounds come from the caller. The allocator does not check collisions or certify arrival. The Arm still checks measured motion and can stop a blocked retreat.
 
-Run `python -m pytest agent_harness/tests/test_depth.py agent_harness/tests/test_grounding.py agent_harness/tests/test_lift_launch.py` for analytic camera, failure-memory and actuator regressions.
+Run `python -m pytest agent_harness/tests/test_depth.py agent_harness/tests/test_grounding.py agent_harness/tests/test_lift_launch.py agent_harness/tests/test_jaw_feedback.py` for analytic camera, failure-memory and actuator regressions.

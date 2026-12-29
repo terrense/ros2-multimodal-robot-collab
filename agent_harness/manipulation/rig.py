@@ -26,6 +26,7 @@ PROFILES = {
 }
 _SPAN = 2 * tan(pi / 8)
 LIMITS = ((-360, 320), (-410, 410), (15, 400))  # desk-relative mm
+XY_TOL_MM = 5
 
 _Rig = namedtuple("_Rig", "PROFILE OFFSET CAM ROT SPAN wrist")
 

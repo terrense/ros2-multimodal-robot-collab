@@ -87,6 +87,12 @@ class Observer:
                 self.identity = self.engine.verify(
                     before, sensors, region, self.phrases.get("subject", "")
                 )
+            elif feedback.narrow_stop(data) and (
+                data.get("carried") or (self.identity or {}).get("status") == "supported"
+            ):
+                # Keep the reference for one fresh inspection. Never carry
+                # the previous positive identity through the aperture stop.
+                self.identity = {"status": "uncertain"}
             else:
                 self.identity = (
                     {"status": "uncertain"}
@@ -148,6 +154,15 @@ def actions(request, *, rejected=None):
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
     allowed = {}
+    inspect = (
+        memory is not None
+        and feedback.narrow_stop(data)
+        and (data.get("carried") or data.get("identity") is not None)
+        and data["remaining"] >= 2
+    )
+    if inspect:
+        # Keep the jaw setpoint. The next frame must stand on its own.
+        result["observe"] = dict(skill="wait", args=dict(steps=1))
     if memory is not None and data["remaining"] < 5:
         result["wait"]["args"]["steps"] = max(1, data["remaining"])
         result["observe"] = dict(skill="wait", args=dict(steps=1))
@@ -158,7 +173,9 @@ def actions(request, *, rejected=None):
         if memory is not None:
             load = compact.hold_state(data)
             why = None
-            if action["skill"] == "grasp" and load in {"supported", "uncertain"}:
+            if inspect and action["skill"] != "wait":
+                why = "inspect_retention"
+            elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
                 why = "destination_conflict"
@@ -303,6 +320,8 @@ def prepare(stage, request):
         context["appearance"] = data.get("identity", {}).get("status", "unknown")
         m = request["memory"]
         context["failures"] = [e["suspect"] for e in m["failures"]]
+        if feedback.narrow_stop(data):
+            context["previous"] = "transport_gap_unverified"
         context["recalled"] = m["recalled"]
     keys = ["first", "second"] if stage == "proposal" else ["first"]
     if stage == "selection":
