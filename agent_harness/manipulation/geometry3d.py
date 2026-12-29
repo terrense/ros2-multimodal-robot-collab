@@ -19,6 +19,10 @@ from .vision import project
 def _wrist(s):
     # Hand camera, in the same already rotated image convention as rgb.wrist_view.
     eef = Rotation.from_quat(s["quat"]).as_matrix()
+    mount = rig.wrist_mount()
+    if mount is not None:
+        translation, rotation = mount
+        return np.asarray(s["pos"]) + eef @ translation, eef @ rotation
     eye = np.asarray(s["pos"]) + eef @ np.array([0.05, 0, -0.097])
     rotation = eef @ Rotation.from_quat([0.707, 0.707, 0, 0]).as_matrix()
     return eye, rotation

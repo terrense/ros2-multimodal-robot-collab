@@ -6,17 +6,14 @@ import math
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from scipy.spatial.transform import Rotation
 
 from . import rig
+from .geometry3d import _wrist
 from .vision import locate, project, ray
 
 
 def wrist_view(s, xyz):
-    # Published Panda hand camera extrinsics relative to the finger site.
-    q = Rotation.from_quat(s["quat"]).as_matrix()
-    camera = q @ Rotation.from_quat([0.707, 0.707, 0, 0]).as_matrix()
-    origin = s["pos"] + q @ np.array([0.05, 0, -0.097])
+    origin, camera = _wrist(s)
     x, y, z = camera.T @ (xyz - origin)
     if z >= -0.01:
         return -1000, -1000
@@ -276,9 +273,7 @@ def refine(s, xyz, *, source=None):
         if a < 42 or b > 232 or a / b < 0.78 or cv2.contourArea(c) < 0.70 * a * b:
             continue
         # Convert residual in sensor pixels to metric XY at the estimated surface.
-        q = Rotation.from_quat(s["quat"]).as_matrix()
-        R = q @ Rotation.from_quat([0.707, 0.707, 0, 0]).as_matrix()
-        C = s["pos"] + q @ np.array([0.05, 0, -0.097])
+        C, R = _wrist(s)
         D = R @ np.array(
             [
                 (384 - u) * math.tan(math.radians(37.5)) / 384,

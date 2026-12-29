@@ -102,8 +102,21 @@ class BrokerBackend:
         if self.pending is not None:
             raise RuntimeError("uncommitted decision")
         seq = len(self.history)
-        self.current = next_frame(seq, self.budget)
+        self.current = self.read_frame(seq)
         return self.builder.build(self.payload(), state_version=seq)
+
+    def read_frame(self, seq):
+        return next_frame(seq, self.budget)
+
+    def transact(self, stage, data):
+        send(dict(op=stage, **data))
+        reply = receive()
+        if set(reply) != {"raw"} or type(reply["raw"]) is not str:
+            raise ValueError("invalid answer")
+        return reply["raw"]
+
+    def emit(self, action):
+        send(dict(op="act", action=action))
 
     def chat(self, prompt, **kwargs):
         payload = json.loads(prompt)["view"]["payload"]
@@ -113,15 +126,8 @@ class BrokerBackend:
             raise ValueError("invalid policy view")
         from .reason import deliberate
 
-        def transact(stage, data):
-            send(dict(op=stage, **data))
-            reply = receive()
-            if set(reply) != {"raw"} or type(reply["raw"]) is not str:
-                raise ValueError("invalid answer")
-            return reply["raw"]
-
         self.pending, self.options = deliberate(
-            payload, self.history, self.current, transact, variant=self.variant
+            payload, self.history, self.current, self.transact, variant=self.variant
         )
         return dict(capability="robot." + self.pending["skill"], arguments=self.pending["args"])
 
@@ -131,7 +137,7 @@ class BrokerBackend:
         action = dict(skill=request.capability.removeprefix("robot."), args=request.arguments)
         if _canonical(action) != _canonical(self.pending):
             raise ValueError("action mismatch")
-        send(dict(op="act", action=action))
+        self.emit(action)
         entry = dict(frame=self.current, action=action)
         if self.options is not None:
             entry["options"] = self.options
@@ -151,7 +157,8 @@ class BrokerBackend:
         pass
 
 
-def rua(budget, variant="rua"):
+def run_closed_loop(backend, ledger_path, ready):
+    """The same System 2, tool registry and receipt loop for both sensor transports."""
     from agent_harness.agent import Budgets, ClosedLoop
     from agent_harness.agent.conditions import LOOP_RECEIPTS_RECOVERY
     from agent_harness.agent.policies import HostedModelPolicy
@@ -160,7 +167,6 @@ def rua(budget, variant="rua"):
 
     from .protocol import SKILLS
 
-    backend = BrokerBackend(budget, variant)
     # Only the transport is redirected. HostedModelPolicy still parses the
     # normalized answer and validates it against the registered capabilities.
     capabilities = ["robot." + name for name in SKILLS]
@@ -175,7 +181,7 @@ def rua(budget, variant="rua"):
         )
         for name in capabilities
     )
-    ledger = ExecutionLedger(Path("/tmp/local.sqlite"))
+    ledger = ExecutionLedger(ledger_path)
     client = ToolClient(
         backend,
         registry,
@@ -199,17 +205,22 @@ def rua(budget, variant="rua"):
             episode_id=uuid.uuid4().hex,
             platform="l1",
             condition=LOOP_RECEIPTS_RECOVERY,
-            budgets=Budgets(max_turns=budget),
+            budgets=Budgets(max_turns=backend.budget),
             now=time.monotonic,
             wait_poll_s=0.001,
         )
-        send({"listening": True})
-        loop.run()
-        # Both clients normally end on the explicit end message, even at budget.
-        raise RuntimeError("RUA terminated before broker")
+        ready()
+        return loop.run()
     finally:
         client.shutdown()
         ledger.close()
+
+
+def rua(budget, variant="rua"):
+    run_closed_loop(
+        BrokerBackend(budget, variant), Path("/tmp/local.sqlite"), lambda: send({"listening": True})
+    )
+    raise RuntimeError("RUA terminated before broker")
 
 
 def main():

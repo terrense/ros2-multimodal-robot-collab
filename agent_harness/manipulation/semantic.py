@@ -5,7 +5,7 @@ The quantized Xenova conversion of CLIP ViT-B/32 is local and hash-pinned.
 Cosines are scaled integers, not probabilities or object labels. No downloads.
 """
 
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
 
 import cv2
@@ -94,7 +94,10 @@ class Semantic:
             return
         for name, expected in FILES.items():
             with (self.root / name).open("rb") as stream:
-                if file_digest(stream, "sha256").hexdigest() != expected:
+                digest = sha256()
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                if digest.hexdigest() != expected:
                     raise ValueError(f"Vision asset verification failed for {name}")
         import onnxruntime as ort
         from tokenizers import Tokenizer
