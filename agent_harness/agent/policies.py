@@ -119,7 +119,12 @@ Rules:
         from .hosted_model import resolve_provider
 
         self._capabilities = list(capabilities)
-        self._provider = resolve_provider(provider)
+        if provider == "broker":
+            if transport is None:
+                raise ValueError("broker requires an explicit transport")
+            self._provider = None
+        else:
+            self._provider = resolve_provider(provider)
         self._system = system_prompt or self.SYSTEM_PROMPT
         self._temperature = temperature
         self._timeout_sec = timeout_sec

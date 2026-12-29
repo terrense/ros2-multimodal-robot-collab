@@ -156,6 +156,9 @@ class ClosedLoop:
                     )
                 continue
 
+            # Capture before handing the mutable model view to policy code.
+            # A second observe() here would consume the next sensor frame.
+            decision_version = view["state_version"]
             try:
                 decision = self._policy.decide(view)
             except Interrupted as error:
@@ -193,7 +196,7 @@ class ClosedLoop:
                     receipts, turns, started, self._interrupt_reason or "interrupted"
                 )
 
-            receipt = self._execute(decision)
+            receipt = self._execute(decision, decision_version)
             if receipt is None:
                 if self._interrupt_event.is_set():
                     # The command is still running; the episode ends without it.
@@ -303,7 +306,7 @@ class ClosedLoop:
         except Exception:  # noqa: BLE001 - a client without the view is not a failure
             return 0
 
-    def _execute(self, decision: Decide) -> ExecutionReceipt | None:
+    def _execute(self, decision: Decide, state_version: int) -> ExecutionReceipt | None:
         try:
             self._registry.require(decision.capability, self._platform)
         except UnsupportedCapability:
@@ -313,6 +316,7 @@ class ClosedLoop:
             command_id=new_command_id(),
             capability=decision.capability,
             arguments=dict(decision.arguments),
+            state_version=state_version,
         )
         submitted = self._client.submit(request)
         if submitted.execution_status is ExecutionStatus.QUEUED:

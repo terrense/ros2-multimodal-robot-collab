@@ -173,11 +173,18 @@ def rua(budget):
         for name in capabilities
     )
     ledger = ExecutionLedger(Path("/tmp/local.sqlite"))
-    client = ToolClient(backend, registry, platform="l1", max_workers=1, ledger=ledger)
+    client = ToolClient(
+        backend,
+        registry,
+        platform="l1",
+        max_workers=1,
+        ledger=ledger,
+        state_version_source=lambda: backend.current["seq"],
+    )
     try:
         policy = HostedModelPolicy(
             capabilities,
-            provider="deepseek",
+            provider="broker",
             transport=backend.chat,
             system_prompt="Use the public observation broker.",
         )

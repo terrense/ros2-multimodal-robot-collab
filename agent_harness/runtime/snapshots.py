@@ -69,6 +69,20 @@ def require_calibration(snapshot: ObservationSnapshot, expected: str) -> None:
         )
 
 
+def _visible(value: Any) -> Any:
+    """Apply the private-key convention even inside arrays of sensor records."""
+    if isinstance(value, dict):
+        return {
+            key: _visible(v) for key, v in value.items()
+            if not (isinstance(key, str) and key.startswith(HIDDEN_PREFIX))
+        }
+    if isinstance(value, list):
+        return [_visible(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_visible(v) for v in value)
+    return value
+
+
 def model_view(
     snapshot: ObservationSnapshot,
     *,
@@ -84,9 +98,6 @@ def model_view(
     if now_s is not None and max_age_s is not None:
         snapshot.require_fresh(now_s, max_age_s)
     data = snapshot.to_dict()
-    data["payload"] = {
-        key: value
-        for key, value in data["payload"].items()
-        if not key.startswith(HIDDEN_PREFIX)
-    }
+    data["payload"] = _visible(data["payload"])
+    data["units"] = _visible(data["units"])
     return data

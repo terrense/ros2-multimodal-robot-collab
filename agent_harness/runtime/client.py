@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Protocol
 
@@ -70,6 +71,7 @@ class ToolClient:
         max_workers: int = 4,
         ledger: ExecutionLedger | None = None,
         platform: str = "ros2",
+        state_version_source: Callable[[], int] | None = None,
     ) -> None:
         self._backend = backend
         self._registry = registry
@@ -81,6 +83,9 @@ class ToolClient:
         self._receipts: dict[str, ExecutionReceipt] = {}
         self._ledger = ledger
         self._fail_closed_reason: str | None = None
+        # An optional adapter-owned, non-consuming revision counter. When
+        # absent we can only detect revisions pushed through observe_state().
+        self._state_version_source = state_version_source
         self._state_version: int | None = None
         #: Which platform's capabilities this client may dispatch. It was
         #: hard-coded to "ros2", which quietly made every L1-only capability
@@ -127,7 +132,7 @@ class ToolClient:
         job = Job(
             command_id=request.command_id,
             resource_key=policy.resource_key,
-            fn=lambda: self._execute(request),
+            fn=lambda: self._execute(request, mutates_world=descriptor.mutates_world),
         )
         queued = self._receipt(
             request,
@@ -162,20 +167,54 @@ class ToolClient:
                     FailureCode.NOT_RECONCILED,
                     f"unresolved commands block side effects: {ids}",
                 )
-        if (
-            request.state_version is not None
-            and self._state_version is not None
-            and request.state_version < self._state_version
-        ):
+        return self._version_refusal(request)
+
+    def _version_refusal(self, request: ActionRequest) -> ExecutionReceipt | None:
+        """Validate against a live counter or the latest explicit adapter update.
+
+        No independent feed means only a bound decision version. Strict atomic
+        acceptance still requires the physical backend to check the same
+        version when applying the command.
+        """
+        expected = request.state_version
+        source = self._state_version_source
+        if expected is None:
+            if source is None:
+                return None  # Legacy, unversioned callers.
+            return self._rejected(request, FailureCode.INVALID_ARGUMENTS, "state_version required")
+        if source is not None:
+            try:
+                current = source()
+                self.observe_state(current)
+            except Exception:  # A configured source must never silently become optional.
+                return self._rejected(
+                    request, FailureCode.UNSAFE_REQUEST, "current state version unavailable"
+                )
+            if current != expected:
+                return self._rejected(
+                    request, FailureCode.STALE_STATE,
+                    f"request state_version {expected} differs from current {current}",
+                )
+        with self._lock:
+            latest = self._state_version
+        if latest is not None and expected < latest:
             return self._rejected(
-                request,
-                FailureCode.STALE_STATE,
-                f"request state_version {request.state_version} is older than "
-                f"current {self._state_version}",
+                request, FailureCode.STALE_STATE,
+                f"request state_version {expected} is older than current {latest}",
             )
         return None
 
-    def _execute(self, request: ActionRequest) -> ExecutionReceipt:
+    def _execute(self, request: ActionRequest, *, mutates_world: bool) -> ExecutionReceipt:
+        # Time waiting for a busy resource can invalidate a fresh submission.
+        if mutates_world:
+            refused = self._version_refusal(request)
+            if refused is not None:
+                refused = replace(refused, resource_key=request.resource_key)
+                with self._lock:
+                    self._receipts[request.command_id] = refused
+                if self._ledger is not None:
+                    self._ledger.record_finished(refused)
+                return refused
         started = time.time()
         if self._ledger is not None:
             self._ledger.record_started(request.command_id)
@@ -276,10 +315,12 @@ class ToolClient:
     # ------------------------------------------------------- safety / state
 
     def observe_state(self, state_version: int) -> None:
-        """Record the adapter's current state version for stale-request gating."""
-        if state_version < 0:
-            raise ValueError("state_version must be non-negative")
-        self._state_version = state_version
+        """Push a monotonic revision. One client belongs to one counter epoch."""
+        if type(state_version) is not int or state_version < 0:
+            raise ValueError("state_version must be a non-negative integer")
+        with self._lock:
+            if self._state_version is None or state_version > self._state_version:
+                self._state_version = state_version
 
     def set_fail_closed(self, reason: str) -> None:
         """Block new side-effecting submissions until an operator clears this."""

@@ -3,7 +3,7 @@
 import json
 import re
 
-from . import compact, protocol
+from . import compact, feedback, protocol
 
 
 def language_request(instruction):
@@ -51,6 +51,7 @@ class Observer:
     def __init__(self, engine, phrases):
         self.engine = engine
         self.phrases = phrases
+        self.previous = []
         self.reference = None
         self.identity = None
 
@@ -72,6 +73,8 @@ class Observer:
         geometry3d.augment(sensors, data["regions"])
         if self.engine is None:
             return
+        feedback.link(self.previous, data["regions"])
+        self.previous = [dict(r) for r in data["regions"]]
         data["language"] = dict(self.phrases)
         data["matches"] = {}
         for role, phrase in self.phrases.items():
@@ -94,9 +97,14 @@ class Observer:
             data["identity"] = self.identity
 
 
-def actions(request):
+def actions(request, *, rejected=None):
     data = request["view"]["data"]
     result = {}
+    memory = request.get("memory")
+    if memory is not None:
+        footprint = feedback.footprint(request)
+        if footprint is not None:
+            result["grasp_previous_site"] = footprint
     for r in data["regions"]:
         key = str(r["id"])
         for i, p in enumerate(r.get("grasp_hypotheses", [])[:3]):
@@ -108,20 +116,31 @@ def actions(request):
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
     allowed = {}
-    memory = request.get("memory")
+    if memory is not None and data["remaining"] < 5:
+        result["wait"]["args"]["steps"] = max(1, data["remaining"])
+        result["observe"] = dict(skill="wait", args=dict(steps=1))
     for name, action in result.items():
         protocol.interpret(json.dumps(action))
         if action in allowed.values():
             continue
         if memory is not None:
             load = compact.hold_state(data)
+            why = None
             if action["skill"] == "grasp" and load in {"supported", "uncertain"}:
-                continue
-            if action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
-                continue
-            if compact.suppress(action, data, memory["failures"]):
+                why = "possible_load"
+            elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
+                why = "no_load_signal"
+            elif feedback.lower_bound(data, action) > data["remaining"]:
+                why = "below_controller_minimum"
+            elif compact.suppress(action, data, memory["failures"]):
+                why = "recent_failure"
+            if why:
+                if rejected is not None:
+                    rejected[name] = why
                 continue
         allowed[name] = action
+    if len(allowed) < 2 and data["remaining"] >= 2:
+        allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
         raise ValueError("insufficient independent actions")
     return allowed
@@ -167,6 +186,14 @@ def prepare(stage, request):
     if request["history"]:
         context["last_action"] = request["history"][-1]["action"]
     if "memory" in request:
+        receipt = feedback.explain(request)
+        if receipt:
+            context["last_motion"] = receipt
+        changed = [r["id"] for r in data["regions"] if r.get("unmatched_number")]
+        if changed:
+            context["unmatched_region_numbers"] = changed
+        if "grasp_previous_site" in choices:
+            context["grasp_previous_site"] = "measured closure point, current occupancy unknown"
         context["visible_phrases"] = data.get("language", {})
         context["CLIP_region_ranking"] = evidence
         tip = visual_option(request, choices)
@@ -180,6 +207,8 @@ def prepare(stage, request):
     if stage == "selection":
         alts = request["comparison"]["branches"]
         names = [next(k for k, a in choices.items() if a == b["action"]) for b in alts]
+        if context.get("visual_candidate") not in names:
+            context.pop("visual_candidate", None)
         context["estimates"] = [
             dict(name=n, geometry=b["score"], cost=b["duration_steps"], note=b["outcome"])
             for b, n in zip(alts, names, strict=True)
@@ -243,6 +272,12 @@ def expand(stage, request, reply):
         extra = visual_option(request, vocabulary)
         if extra and vocabulary[extra] not in chosen:
             chosen.append(vocabulary[extra])
+        if len(chosen) == 2 and "wait" in vocabulary and vocabulary["wait"] not in chosen:
+            from . import recovery
+
+            d = request["view"]["data"]
+            if all(recovery.nominal_cost(d, a) > d["remaining"] for a in chosen):
+                chosen.append(vocabulary["wait"])
         return json.dumps(dict(options=chosen))
     if stage == "selection":
         return json.dumps(dict(selected=request["proposed"].index(chosen[0]), reason=obj["first"]))

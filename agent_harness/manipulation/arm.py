@@ -25,6 +25,8 @@ class Arm:
     ROT_TOL = 0.06
     MIN_GRASP_Z = 0.021
     STALL_STEPS = 6
+    SETTLE_STEPS = 4  # Additional stall grace only, never extend the stage or skill budget.
+    REPOSITION_XY = 0.010
 
     def __init__(self):
         self.grip = -1
@@ -88,7 +90,15 @@ class Arm:
         self._check_bounds(goal)
         stable = 0
         best, stale = np.inf, 0
+        previous, closing, grace = None, 0, 0
         for n in range(limit + 1):
+            if self._report["skill"] == "release":
+                # The jaw setpoint does not prove a retained load. Stop before
+                # descending or opening if the public aperture contradicts it.
+                gap = self._report["opening_mm"]
+                if not 5 < gap < 70:
+                    self._report["transport_gap_lost"] = True
+                    raise _Stop("empty_closure" if gap <= 5 else "close_unconfirmed")
             dp = goal - s["pos"]
             dr = self._orientation_error(s)
             angle = float(np.linalg.norm(dr))
@@ -107,8 +117,22 @@ class Arm:
                 best, stale = distance, 0
             else:
                 stale += 1
+            # After overshoot the best-ever sample can be a single pass
+            # through the goal. Allow a short return toward it only for free
+            # travel, with two consecutive measurable decreases. This never
+            # accepts the pose or relaxes the contact/rotation tolerances.
+            closing = closing + 1 if previous is not None and previous - distance >= 0.0003 else 0
+            previous = distance
             if not near and stale >= self.STALL_STEPS:
-                raise _Stop("blocked")
+                if (
+                    stage not in {"transit", "move"}
+                    or distance > 3 * self.Z_TOL
+                    or closing < 2
+                    or grace >= self.SETTLE_STEPS
+                ):
+                    raise _Stop("blocked")
+                grace += 1
+                self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
             if n == limit:
                 raise _Stop("timeout")
             self._require(1 + reserve)
@@ -137,6 +161,7 @@ class Arm:
         return s
 
     def _plan(self, s, name, a):
+        source = s
         start = np.asarray(s["pos"])
         if name in ("wait", "open", "close"):
             n = a["steps"] if name == "wait" else 12
@@ -204,8 +229,17 @@ class Arm:
             if s.get("images"):
                 from .rgb import refine
 
-                x, y, z = refine(s, (x, y, z))
+                original = np.array([x, y, z])
+                x, y, z = refine(s, (x, y, z), source=source)
                 goal = np.array([x, y, max(self.MIN_GRASP_Z, z)])
+                self._check_bounds(goal)
+                self._report["correction_mm"] = _millimetres(np.array([x, y, z]) - original)
+                if np.linalg.norm(goal[:2] - original[:2]) > self.REPOSITION_XY:
+                    # Recenter above the refined point, never cut diagonally
+                    # across neighboring objects on the way down.
+                    s = yield from self.target(
+                        s, [x, y, travel], stage="transit", reserve=reserve, grip=transit_grip
+                    )
             if self._report["opening_mm"] < 70:
                 raise _Stop("open_unconfirmed")
         s = yield from self.target(s, goal, stage="descend", reserve=reserve, grip=transit_grip)

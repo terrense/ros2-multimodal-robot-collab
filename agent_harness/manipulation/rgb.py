@@ -246,10 +246,16 @@ def observe(s):
     ]
 
 
-def refine(s, xyz):
+def refine(s, xyz, *, source=None):
     """Optional second-view correction at hover. Reject partial or distant fits."""
     if s["images"][1].shape != (256, 256, 3):
         return xyz
+    if source is not None:
+        from .stereo import refine_cap
+
+        corrected = refine_cap(source, s, xyz)
+        if corrected is not None:
+            return corrected
     x, y, z = xyz
     top = np.array([x, y, 2 * z])
     cx, cy = wrist_view(s, top)

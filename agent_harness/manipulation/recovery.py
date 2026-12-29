@@ -62,6 +62,9 @@ def _frame(frame, seq):
             }
         )
         d["motion_status"] = receipt["status"]
+        if "correction_mm" in receipt:
+            d["correction_mm"] = _vec(receipt["correction_mm"])
+        d["preflight_only"] = receipt.get("stage") == "guard"
     stroke = src.get("stroke")
     if stroke is not None:
         _check(type(stroke) is dict and type(stroke["lift_mm"]) is int)
@@ -110,6 +113,8 @@ def _evidence(before, action, after):
     stroke = after.get("stroke")
     if skill == "grasp":
         goal = _target(args)
+        correction = after.get("correction_mm", [0, 0, 0])
+        goal = [a + b for a, b in zip(goal, correction, strict=True)]
         goal[2] = max(21, goal[2])
         if stroke is not None:
             # Post-action telemetry, never visible in the pre-action forecast.
@@ -268,12 +273,26 @@ def _duration(d, action, target):
         return 12
     if skill == "move":
         return min(36, 4 + round(dist(d["xyz_mm"], target) / 10))
-    travel = max(216, target[2] + 90, d["xyz_mm"][2])
+    # A release clearance is already included in target[2].
+    travel = max(216, args["height"] + 90, target[2], d["xyz_mm"][2])
     path = dist(d["xyz_mm"][:2], target[:2]) + travel - d["xyz_mm"][2]
     path += abs(travel - target[2])
     if skill == "grasp":
         path += max(225, target[2] + 130) - target[2]
     return 24 + round(path / 12)
+
+
+def nominal_cost(data, action):
+    args = action["args"]
+    target = list(data["xyz_mm"])
+    if action["skill"] in ("grasp", "release"):
+        target = _target(args)
+        target[2] = (
+            max(21, target[2]) if action["skill"] == "grasp" else target[2] + args["clearance"]
+        )
+    elif action["skill"] == "move":
+        target = [x + args[k] for x, k in zip(target, "xyz", strict=True)]
+    return _duration(data, action, target)
 
 
 def _fit(d, args, target, failures):
@@ -451,7 +470,7 @@ def _replay(history, frame):
             event = dict(context=key, options=options, trials=trials)
         item = _evidence(old, action, new)
         evidence.append(item)
-        if item["suspect"]:
+        if item["suspect"] and not new.get("preflight_only"):
             failures.append(item)
         if item["hold_supported"] and bank.learn(records, event, action, {"held": True}):
             accepted.append(i)
