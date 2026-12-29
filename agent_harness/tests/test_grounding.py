@@ -47,6 +47,30 @@ def test_free_mentions_require_visible_text():
         g.queries(text, '{"subject":"cog","destination":"shelf","pose":1}')
 
 
+def test_coincident_roles_need_support_only_when_depth_is_available():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    region = data["regions"][0]
+    data["language"] = {"subject": "gear", "destination": "shelf"}
+    data["matches"] = {
+        role: dict(status="candidate", best_id=region["id"]) for role in data["language"]
+    }
+    assert "grasp_7" in g.actions(request)
+    data["depth_available"] = True
+    rejected = {}
+    assert "grasp_7" not in g.actions(request, rejected=rejected)
+    assert rejected["grasp_7"] == "destination_conflict"
+    region["stereo_confidence"] = 45
+    assert "grasp_7" in g.actions(request)
+    region["stereo_confidence"] = 0
+    contact = region["grasp_hypotheses"][0]
+    data["regions"].append(dict(region, id=3, depth_contact=contact, grasp_hypotheses=[contact]))
+    assert "grasp_7" in g.actions(request)
+    assert "angle1_7" not in g.actions(request)
+    data["language"]["destination"] = "gear"
+    assert "angle1_7" in g.actions(request)
+
+
 def test_distinct_receiving_region_does_not_become_the_only_pick():
     request = reason.public([], frame(), True)
     data = request["view"]["data"]

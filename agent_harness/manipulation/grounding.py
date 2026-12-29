@@ -136,6 +136,13 @@ class Observer:
             data["identity"] = self.identity
 
 
+def _supported_contacts(regions):
+    return [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
+    ]
+
+
 def _destination_contacts(data):
     """Protect a distinct receiving region for this observation only.
 
@@ -159,6 +166,15 @@ def _destination_contacts(data):
     if subject.get("status") == "uncertain" and data.get("depth_available"):
         return [p for p in contacts if p != receiver.get("depth_contact")]
     target = by_id.get(subject.get("best_id"))
+    if (
+        subject.get("status") == "candidate" and target is receiver
+        and data.get("depth_available") and not receiver.get("depth_contact")
+        and receiver.get("stereo_confidence", 0) < 45
+    ):
+        # Competing phrases on one silhouette provide no independent
+        # evidence of a pinch. Keep any shared, supported contact eligible.
+        supported = _supported_contacts(data["regions"])
+        return [p for p in contacts if p not in supported]
     if subject.get("status") != "candidate" or target is None or target is receiver:
         return []
     return [
@@ -185,10 +201,7 @@ def _unverified_substitutes(data):
     regions = data["regions"]
     if not any(r.get("finger_obstacle") and r.get("depth_contact") for r in regions):
         return []
-    supported = [
-        p for r in regions for p in r.get("grasp_hypotheses", [])
-        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
-    ]
+    supported = _supported_contacts(regions)
     return [
         p for r in regions for p in r.get("grasp_hypotheses", [])
         if p not in supported
