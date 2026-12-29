@@ -67,6 +67,7 @@ class Session:
             raise ValueError("a public instruction and positive budgets are required")
         self.path = Path(directory or os.environ["RUA_RUN_DIR"]) / uuid.uuid4().hex
         self.path.mkdir(parents=True)
+        self._log_lock = threading.Lock()
         self.model = model or LocalModel(self.log, usage)
         self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
         self.backend = Stream(self.turns, self.model)
@@ -81,7 +82,8 @@ class Session:
         self.log("begin", instruction=instruction, horizon=horizon, turns=self.turns)
 
     def log(self, event, **data):
-        with (self.path / "events.jsonl").open("a", encoding="utf8") as stream:
+        # Serialize open through close across the planner and sensor threads.
+        with self._log_lock, (self.path / "events.jsonl").open("a", encoding="utf8") as stream:
             print(json.dumps(dict(event=event, seq=self.seq, **data), allow_nan=False), file=stream)
 
     def _run(self):
