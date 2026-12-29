@@ -215,14 +215,19 @@ def prepare(stage, request):
         context["recalled"] = m["recalled"]
     keys = ["first", "second"] if stage == "proposal" else ["first"]
     if stage == "selection":
-        alts = request["comparison"]["branches"]
-        names = [next(k for k, a in choices.items() if a == b["action"]) for b in alts]
+        comparison = request["comparison"]
+        proposed = request["proposed"]
+        names = [next(k for k, a in choices.items() if a == action) for action in proposed]
         if context.get("visual_candidate") not in names:
             context.pop("visual_candidate", None)
-        context["estimates"] = [
-            dict(name=n, geometry=b["score"], cost=b["duration_steps"], note=b["outcome"])
-            for b, n in zip(alts, names, strict=True)
-        ]
+        if comparison is not None:
+            alts = comparison["branches"]
+            if [b["action"] for b in alts] != proposed:
+                raise ValueError("comparison and proposed actions disagree")
+            context["estimates"] = [
+                dict(name=n, geometry=b["score"], cost=b["duration_steps"], note=b["outcome"])
+                for b, n in zip(alts, names, strict=True)
+            ]
     else:
         names = list(choices)
     context["shapes_by_id"] = {str(r["id"]): r["kind"] for r in data["regions"]}

@@ -81,13 +81,14 @@ def bare(budget):
 class BrokerBackend:
     """An action receipt confirms the local send only. No privileged feedback."""
 
-    def __init__(self, budget):
+    def __init__(self, budget, variant="rua"):
         from agent_harness.runtime import SnapshotBuilder
 
         self.builder = SnapshotBuilder(
             sensor_id="public", calibration_version="1", frame_id="map", clock=time.monotonic
         )
         self.budget = budget
+        self.variant = variant
         self.history = []
         self.current = None
         self.pending = None
@@ -95,7 +96,7 @@ class BrokerBackend:
     def payload(self):
         from .reason import public
 
-        return public(self.history, self.current, True)
+        return public(self.history, self.current, True, variant=self.variant)
 
     def observe(self):
         if self.pending is not None:
@@ -119,7 +120,9 @@ class BrokerBackend:
                 raise ValueError("invalid answer")
             return reply["raw"]
 
-        self.pending, self.options = deliberate(payload, self.history, self.current, transact)
+        self.pending, self.options = deliberate(
+            payload, self.history, self.current, transact, variant=self.variant
+        )
         return dict(capability="robot." + self.pending["skill"], arguments=self.pending["args"])
 
     def execute(self, request):
@@ -148,7 +151,7 @@ class BrokerBackend:
         pass
 
 
-def rua(budget):
+def rua(budget, variant="rua"):
     from agent_harness.agent import Budgets, ClosedLoop
     from agent_harness.agent.conditions import LOOP_RECEIPTS_RECOVERY
     from agent_harness.agent.policies import HostedModelPolicy
@@ -157,7 +160,7 @@ def rua(budget):
 
     from .protocol import SKILLS
 
-    backend = BrokerBackend(budget)
+    backend = BrokerBackend(budget, variant)
     # Only the transport is redirected. HostedModelPolicy still parses the
     # normalized answer and validates it against the registered capabilities.
     capabilities = ["robot." + name for name in SKILLS]
@@ -214,7 +217,7 @@ def main():
         hello = receive()
         if (
             set(hello) != {"policy", "budget"}
-            or hello["policy"] not in ("bare", "rua")
+            or hello["policy"] not in ("bare", "rua", "nomem", "nocf")
             or type(hello["budget"]) is not int
             or hello["budget"] <= 0
         ):
@@ -223,6 +226,6 @@ def main():
             send({"listening": True})
             bare(hello["budget"])
         else:
-            rua(hello["budget"])
+            rua(hello["budget"], hello["policy"])
     except End:
         return

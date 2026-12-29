@@ -465,8 +465,12 @@ def _local_retry(before, current, previous, retry):
     return abs(a["width_mm"] - b["width_mm"]) <= 14 and dist(a["xyz_mm"][:2], b["xyz_mm"][:2]) <= 35
 
 
-def _replay(history, frame):
+VARIANTS = ("rua", "nomem", "nocf")
+
+
+def _replay(history, frame, variant="rua", audit=None):
     """Rebuild the bank sequentially. Future frames never enter a forecast."""
+    _check(variant in VARIANTS)
     records, evidence, failures, accepted = [], [], [], []
     observations = [_frame(h["frame"], i) for i, h in enumerate(history)]
     observations.append(_frame(frame, len(history)))
@@ -482,7 +486,8 @@ def _replay(history, frame):
         )
         # Only a recovery after a measured anomaly can become a positive record.
         event = None
-        if recent and _local_retry(observations[i - 1], old, recent, action):
+        local = bool(recent and _local_retry(observations[i - 1], old, recent, action))
+        if local and variant == "rua":
             key = _context(old, recent)
             _, trials = _trials(old, failures, options)
             event = dict(context=key, options=options, trials=trials)
@@ -490,12 +495,34 @@ def _replay(history, frame):
         evidence.append(item)
         if item["suspect"] and not new.get("preflight_only"):
             failures.append(item)
-        if item["hold_supported"] and bank.learn(records, event, action, {"held": True}):
-            accepted.append(i)
+        written = False
+        if event and item["hold_supported"]:
+            written = bool(bank.learn(records, event, action, {"held": True}))
+            if written:
+                accepted.append(i)
+        if audit is not None:
+            # Keep a replayable chain from a command to a NEW observation.
+            # A sent command is never treated as evidence of a physical transition.
+            trial = event["trials"][options.index(action)] if event else None
+            audit.append(
+                dict(
+                    basis=old["seq"],
+                    observed=new["seq"],
+                    execution=new.get("motion_status"),
+                    guard=bool(new.get("preflight_only")),
+                    moved_mm=item["moved_mm"],
+                    suspect=item["suspect"],
+                    measured_hold=item["hold_supported"],
+                    previous_failure=recent["suspect"] if recent else None,
+                    local_retry=local,
+                    verified_gain=trial["gain"] if trial else None,
+                    written=written,
+                )
+            )
     current = observations[-1]
     suspect = bool(evidence and evidence[-1]["suspect"] and not current.get("preflight_only"))
     key = _context(current, evidence[-1] if suspect else None)
-    recalled = _recall(records, key)
+    recalled = _recall(records, key) if variant != "nomem" else []
     report = dict(
         suspect=suspect,
         evidence=evidence[-2:],
@@ -512,17 +539,32 @@ def export_bank(history, frame):
     return deepcopy(_replay(history, frame)[3])
 
 
-def prepare(history, frame):
+def prepare(history, frame, variant="rua"):
     """Return measured evidence, distinct failure observations and confirmed recall."""
-    return _replay(history, frame)[2]
+    return _replay(history, frame, variant)[2]
 
 
-def compare(history, frame, options):
+def trace(history, frame, variant="rua"):
+    """Audit the last transition only. Never send audit diagnostics to the model."""
+    visits = []
+    _, _, report, _ = _replay(history, frame, variant, visits)
+    return dict(
+        last=visits[-1] if visits else None,
+        query_after_anomaly=variant != "nomem" and report["suspect"],
+        read_enabled=variant != "nomem",
+        verified_writes_enabled=variant == "rua",
+        bank_size=report["bank_size"],
+        recalled_count=len(report["recalled"]),
+    )
+
+
+def compare(history, frame, options, variant="rua"):
     """Score candidate feasibility relative to a zero-credit equal-time hold.
 
     Scores are small ordinal hints, not success labels or action selections.
     """
-    current, failures, report, _ = _replay(history, frame)
+    _check(variant in ("rua", "nomem"))
+    current, failures, report, _ = _replay(history, frame, variant)
     state_hash, trials = _trials(current, failures, _options(options))
     branches = [{k: v for k, v in t.items() if k not in ("gain", "delta", "after")} for t in trials]
     return dict(

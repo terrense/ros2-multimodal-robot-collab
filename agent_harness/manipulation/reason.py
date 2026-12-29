@@ -9,7 +9,7 @@ def encode(x):
     return json.dumps(x, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def public(history, frame, rua):
+def public(history, frame, rua, *, variant="rua"):
     past = []
     for h in history[-2:]:
         d = h["frame"]["data"]
@@ -18,7 +18,7 @@ def public(history, frame, rua):
         )
     result = dict(view=frame, history=past)
     if rua:
-        result["memory"] = recovery.prepare(history, frame)
+        result["memory"] = recovery.prepare(history, frame, variant)
         # Retain only public evidence for the particular region addressed.
         # A new number at the same image location cannot inherit this rank.
         if history and history[-1]["action"]["skill"] == "grasp":
@@ -76,10 +76,14 @@ def choose(raw, choices):
     return d["selected"]
 
 
-def deliberate(payload, history, frame, transact):
+def deliberate(payload, history, frame, transact, *, variant="rua"):
     proposal = transact("proposal", payload)
     options = candidates(proposal)
-    analysis = review(history, frame, options)
+    if variant not in recovery.VARIANTS:
+        raise ValueError("unknown variant")
+    # No simulated trials or simulated credit in nocf. The same proposals
+    # are presented for a fresh model selection in all three RUA runs.
+    analysis = None if variant == "nocf" else recovery.compare(history, frame, options, variant)
     reply = transact(
         "selection",
         dict(**payload, proposed=protocol.parse(proposal)["options"], comparison=analysis),
