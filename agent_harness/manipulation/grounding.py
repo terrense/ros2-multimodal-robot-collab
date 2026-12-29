@@ -141,6 +141,41 @@ def actions(request, *, rejected=None):
                     rejected[name] = why
                 continue
         allowed[name] = action
+    # For a visually supported load with an intended destination, a raw open
+    # bypasses the measured release approach. Retain inspection and every
+    # feasible release. Leave stand-alone jaw commands and mismatches alone.
+    if (
+        memory is not None
+        and "open" in allowed
+        and len(allowed) >= 3
+        and data.get("language", {}).get("destination")
+        and (data.get("identity") or {}).get("status") == "supported"
+        and compact.hold_state(data) == "supported"
+        and any(a["skill"] == "release" for a in allowed.values())
+    ):
+        del allowed["open"]
+        if rejected is not None:
+            rejected["open"] = "unguarded_drop"
+    # A successful relative motion can still consume every remaining decision.
+    # After two identical open-jaw probes, leave that direction out for one
+    # choice only if a feasible grasp is available. Keep the other options.
+    history = request.get("history", [])
+    if (
+        memory is not None
+        and len(history) >= 2
+        and data["opening_mm"] >= 70
+        and (data.get("execution") or {}).get("status") == "reached"
+        and len(allowed) >= 3
+        and any(a["skill"] == "grasp" for a in allowed.values())
+        and history[-1]["action"] == history[-2]["action"]
+        and history[-1]["action"]["skill"] == "move"
+        and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
+    ):
+        for key, act in list(allowed.items()):
+            if act == history[-1]["action"]:
+                del allowed[key]
+                if rejected is not None:
+                    rejected[key] = "repeated_open_probe"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:

@@ -109,7 +109,10 @@ class Arm:
         stable = 0
         best, stale = np.inf, 0
         previous, closing, grace = None, 0, 0
-        for n in range(limit + 1):
+        # Rate-limited joints may need longer on a tall approach. Permit one
+        # bounded extension only while fresh samples show actual progress.
+        cap = limit
+        for n in range(2 * limit + 1):
             if placing or stage == "lift":
                 # A transient loss can disappear by the endpoint. Preserve the
                 # first contradictory measurement and stop before the next tick.
@@ -156,14 +159,17 @@ class Arm:
                     raise _Stop("blocked")
                 grace += 1
                 self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
-            if n == limit:
-                raise _Stop("timeout")
+            if n == cap:
+                if stage != "descend" or cap != limit or closing < 3:
+                    raise _Stop("timeout")
+                cap += limit
+                self._report["extended_descent"] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
             if stage == "descend" and not placing:
                 # At 50 mm per full OSC command, gain 36 can request 1.8 times
                 # the remaining displacement. Taper to 0.9 near contact. Keep
-                # the same pose gates, stall logic, and number of observations.
+                # the same pose gates, stall logic, and two-sample acceptance.
                 blend = np.clip((np.linalg.norm(dp) - 0.010) / 0.020, 0, 1)
                 gain = 18 * (1 + blend)
             cmd = np.r_[
