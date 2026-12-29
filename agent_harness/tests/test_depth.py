@@ -148,6 +148,35 @@ def test_contact_follow_reaches_updated_pose_and_still_requires_a_load():
     assert report["steps"] == t
 
 
+@pytest.mark.parametrize("occluded", [True, False])
+def test_follow_stop_distinguishes_age_and_total_displacement(occluded):
+    from agent_harness.manipulation.arm import Arm
+
+    arm = Arm()
+    s = scene(center=(0.035, -0.03), yaw=0)
+    s["pos"] = np.array([-0.14, -0.03, 0.26])
+    _, cap = depth.add_contacts(s, [])[0]
+    motion = arm.execute(s, dict(skill="grasp", args=cap["depth_contact"]), remaining=150)
+    cmd = next(motion)
+    for tick in range(1, 151):
+        p = s["pos"] + np.clip(0.05 * cmd[:3], -0.006, 0.006)
+        s = scene(center=(0.035, -0.03 + 0.00165 * tick), yaw=0)
+        if occluded and tick >= 16:
+            s["depth_m"] = np.zeros_like(s["depth_m"])
+        s["pos"] = p
+        try:
+            cmd = motion.send(s)
+        except StopIteration:
+            break
+    report = arm.receipt()
+    assert report["status"] == "blocked" and report["track_expired"]
+    assert report["track_stale"] is occluded
+    assert report["track_shift_exceeded"] is not occluded
+    assert (report["track_age_ticks"] > 18) is occluded
+    assert (report["rejected_shift_um"] > 95000) is not occluded
+    assert "close" not in report["stage_steps"]
+
+
 def test_absent_and_empty_depth_preserve_rgb():
     s = scene()
     s.pop("depth_m")

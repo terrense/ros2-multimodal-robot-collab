@@ -152,8 +152,18 @@ class Arm:
                 stamp, center, velocity = follow
                 predicted = center + (tick - stamp + 3) * velocity
                 correction = predicted - self._track.samples[0][1:]
-                if tick - stamp > 18 or np.linalg.norm(correction) > 95:
-                    self._report["track_expired"] = True
+                age = tick - stamp
+                shift = float(np.linalg.norm(correction))
+                if age > 18 or shift > 95:
+                    # Keep correction_mm as the last accepted offset. The
+                    # rejected request can hit either guard, or both.
+                    self._report.update(
+                        track_expired=True,
+                        track_age_ticks=age,
+                        rejected_shift_um=round(1000 * shift),
+                        track_stale=age > 18,
+                        track_shift_exceeded=shift > 95,
+                    )
                     raise _Stop("blocked")
                 goal[:2] = predicted / 1000
                 self._check_bounds(goal)
