@@ -5,14 +5,38 @@ from math import ceil, dist
 from . import rig
 
 
+def narrow_stop(data):
+    """A previously loaded transport hit the lower jaw gate with a residual gap.
+
+    An interrupted move establishes a threshold crossing, not a release.
+    Do not extend this inference to initial closure or lift launch.
+    """
+    m = data.get("execution") or {}
+    return (
+        m.get("transport_gap_lost") is True
+        and m.get("status") == "empty_closure"
+        and 0 < data["opening_mm"] <= 5
+        and m.get("opening_mm") == data["opening_mm"]
+        and (
+            (m.get("skill") == "move" and m.get("guarded_move") is True)
+            or (m.get("skill") == "release" and m.get("stage") in {"raise", "transit", "descend"})
+        )
+    )
+
+
 def outside(data, act):
-    """Reject definite endpoint violations. The controller rechecks unrounded poses."""
+    """Keep a grasp's XY acceptance disk inside the workspace before proposing it."""
     skill, a = act["skill"], act["args"]
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
     elif skill in ("grasp", "release"):
         goal = rig.locate_mm(a["u"], a["v"], a["height"])
         goal[2] = max(21, goal[2]) if skill == "grasp" else goal[2] + a["clearance"]
+        if skill == "grasp" and any(
+            p - rig.XY_TOL_MM < lo or p + rig.XY_TOL_MM > hi
+            for p, (lo, hi) in zip(goal[:2], rig.LIMITS[:2], strict=True)
+        ):
+            return True
     else:
         return False
     return any(p < lo or p > hi for p, (lo, hi) in zip(goal, rig.LIMITS, strict=True))
@@ -65,6 +89,12 @@ def explain(request):
         report["hover_adjustment_mm"] = m["correction_mm"]
     if m.get("transport_gap_lost"):
         report["load_signal_lost"] = True
+        if narrow_stop(d):
+            report["retention"] = "uncertain"
+        if m.get("stage") == "lift" and m.get("lift_z_gap_mm"):
+            z, aperture = m["lift_z_gap_mm"][0]
+            report["initial_lift_gap_mm"] = aperture
+            report["rise_before_gap_loss_mm"] = d["xyz_mm"][2] - z
     return report
 
 

@@ -105,6 +105,27 @@ def test_tracking_tolerance_cannot_override_skill_gate(skill, gap, tracking, sta
     assert len(report["jaw"]["samples_mm"]) == report["steps"] == 12
 
 
+@pytest.mark.parametrize("tail,status,ticks", [
+    ([18, 17, 17], "reached", 16),
+    ([15, 5], "empty_closure", 15),
+    ([28, 26, 24, 22, 20], "close_unconfirmed", 18),
+])
+def test_launch_waits_for_measured_closure(tail, status, ticks):
+    readings = [75] * 10 + [40, 35, 30] + tail
+
+    def read(stage, step, cmd):
+        if stage == "close":
+            assert not cmd[:6].any() and cmd[-1] == 1
+            return readings[step - 1]
+        return tail[-1] if stage == "lift" else 80
+
+    report = drive(Arm(), "grasp", sample(80), read)
+    assert report["status"] == status
+    assert report["jaw"]["settle_steps"] == ticks - 13
+    assert report["stage_steps"]["close"] == ticks
+    assert ("lift" in report["stage_steps"]) == (status == "reached")
+
+
 def test_insufficient_budget_never_starts_opening():
     def read(_, __, cmd):
         assert not cmd.any()

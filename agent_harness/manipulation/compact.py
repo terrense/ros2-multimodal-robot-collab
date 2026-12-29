@@ -6,7 +6,7 @@ No simulator, key, task-name branch or language-specific object heuristic.
 
 import json
 
-from . import protocol, recovery
+from . import feedback, protocol, recovery
 
 
 def catalog(data):
@@ -46,6 +46,8 @@ def hold_state(data):
     """
     if recovery._held(data):
         return "supported"
+    if feedback.narrow_stop(data):
+        return "uncertain"
     motion = data.get("execution") or {}
     gap = data["opening_mm"]
     # Mid-gap and a failed release are conflicting evidence. Neither a blank
@@ -92,8 +94,8 @@ def suppress(action, data, failures):
         and last.get("moved_mm", 0) > max(10, 2 * sum(x*x for x in err) ** 0.5)
     ):
         return False
-    veto = {"blocked", "timeout", "out_of_bounds", "empty_closure", "no_motion",
-            "insufficient_budget"}
+    veto = {"blocked", "timeout", "out_of_bounds", "empty_closure", "lift_gap_lost", "no_motion",
+            "transport_gap_unverified", "insufficient_budget"}
     return any(f["suspect"] in veto for f in matches)
 
 

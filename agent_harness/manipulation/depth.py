@@ -21,6 +21,24 @@ def _points(depth):
     return points
 
 
+def _finger_obstacle(points, center, yaw, height, top):
+    """Positive evidence in either open finger's descent path, in mm.
+
+    Look along the jaw's local Y axis, outside the 70 mm maximum cap
+    width. Exclude the table and high returns from the arm itself. Missing
+    returns cannot certify clearance.
+    """
+    z = points[:, :, 2]
+    sample = points[(z >= height - 4) & (z <= top + 25), :2] - center
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    along, across = (sample @ [[c, -s], [s, c]]).T
+    for side in (-1, 1):
+        strip = (abs(along) <= 10) & (side * across >= 40) & (side * across <= 53)
+        if strip.sum() >= 5 and np.ptp(along[strip]) >= 7:
+            return True
+    return False
+
+
 def _caps(s):
     points = _points(s["depth_m"])
     z = np.ascontiguousarray(points[:, :, 2])
@@ -84,6 +102,7 @@ def _caps(s):
                 split=False,
                 depth_top_mm=top,
                 depth_width_mm=round(short),
+                finger_obstacle=_finger_obstacle(points, center, yaw, height, top),
                 depth_contact=contact,
             ),
         )
@@ -104,9 +123,69 @@ def add_contacts(s, pairs):
         ]
         if len(matches) == 1 and "depth_contact" not in matches[0]:
             matches[0].update(
-                {k: cap[k] for k in ("depth_top_mm", "depth_width_mm", "depth_contact")}
+                {
+                    k: cap[k]
+                    for k in ("depth_top_mm", "depth_width_mm", "depth_contact", "finger_obstacle")
+                }
             )
         elif len(added) < 4:
             cap["depth_only"] = True
             added.append((box, cap))
     return pairs + added
+
+
+class ContactTrack:
+    """Short-lived track of one selected cap, measured in mm per sensor tick."""
+
+    @classmethod
+    def start(cls, sensors, args):
+        if sensors.get("depth_m") is None:
+            return None
+        matches = [r for _, r in _caps(sensors) if r["depth_contact"] == args]
+        return cls(matches[0]) if len(matches) == 1 else None
+
+    def __init__(self, cap):
+        self.width = cap["depth_width_mm"]
+        self.top = cap["depth_top_mm"]
+        self.yaw = cap["depth_contact"]["yaw"]
+        self.samples = [(0, *cap["xyz_mm"][:2])]
+        self.obstructed = int(cap.get("finger_obstacle", False))
+        self.lost = False
+
+    def observe(self, tick, sensors):
+        if self.lost or tick % 3:
+            return
+        t, x, y = self.samples[-1]
+        if tick <= t or tick - t > 12 or sensors.get("depth_m") is None:
+            self.lost = True
+            return
+        near = []
+        for _, r in _caps(sensors):
+            px, py = r["xyz_mm"][:2]
+            if (
+                abs(r["depth_width_mm"] - self.width) <= 5
+                and abs(r["depth_top_mm"] - self.top) <= 4
+                and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
+                and np.hypot(px - x, py - y) <= 4 + 2 * (tick - t)
+            ):
+                near.append((px, py, r.get("finger_obstacle", False)))
+        if len(near) > 1:
+            self.lost = True
+        elif near:
+            px, py, blocked = near[0]
+            self.samples.append((tick, px, py))
+            self.obstructed = self.obstructed + 1 if blocked else 0
+
+    def motion(self, tick):
+        """No extrapolation from a single displacement or a stale hover view."""
+        if self.lost or len(self.samples) < 5 or tick - self.samples[-1][0] > 6:
+            return None
+        recent = np.asarray(self.samples[-12:], dtype=float)
+        time, xy = recent[:, 0], recent[:, 1:]
+        dt = time - time.mean()
+        velocity = dt @ xy / (dt @ dt)
+        center = xy.mean(axis=0)
+        errors = np.linalg.norm(xy - center - dt[:, None] * velocity, axis=1)
+        if not 0.4 <= np.linalg.norm(velocity) <= 2 or errors.max() > 3:
+            return None
+        return center + (tick - time.mean()) * velocity, velocity

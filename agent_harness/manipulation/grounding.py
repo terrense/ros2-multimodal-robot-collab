@@ -87,6 +87,12 @@ class Observer:
                 self.identity = self.engine.verify(
                     before, sensors, region, self.phrases.get("subject", "")
                 )
+            elif feedback.narrow_stop(data) and (
+                data.get("carried") or (self.identity or {}).get("status") == "supported"
+            ):
+                # Keep the reference for one fresh inspection. Never carry
+                # the previous positive identity through the aperture stop.
+                self.identity = {"status": "uncertain"}
             else:
                 self.identity = (
                     {"status": "uncertain"}
@@ -98,10 +104,71 @@ class Observer:
             data["identity"] = self.identity
 
 
+def _destination_contacts(data):
+    """Protect a distinct receiving region for this observation only.
+
+    Rank both phrases independently. With depth, also protect a matched
+    destination when the subject is unresolved and the pinch has no
+    independent physical support. Never persist image IDs.
+    """
+    phrases = data.get("language", {})
+    matches = data.get("matches", {})
+    if not all(phrases.get(role) for role in ("subject", "destination")):
+        return []
+    if phrases["subject"] == phrases["destination"]:
+        return []
+    subject = matches.get("subject", {})
+    dest = matches.get("destination", {})
+    by_id = {r["id"]: r for r in data["regions"]}
+    receiver = by_id.get(dest.get("best_id"))
+    if dest.get("status") != "candidate" or receiver is None:
+        return []
+    contacts = receiver.get("grasp_hypotheses", [])
+    if subject.get("status") == "uncertain" and data.get("depth_available"):
+        return [p for p in contacts if p != receiver.get("depth_contact")]
+    target = by_id.get(subject.get("best_id"))
+    if subject.get("status") != "candidate" or target is None or target is receiver:
+        return []
+    return [
+        p for p in contacts if p not in target.get("grasp_hypotheses", [])
+    ]
+
+
+def _unverified_substitutes(data):
+    """Do not substitute an unrelated silhouette for a blocked 3-D pinch.
+
+    Re-evaluate the ambiguity from scratch. A newly clear depth contact,
+    independent stereo estimate or distinct subject match lifts the veto.
+    """
+    if not data.get("depth_available"):
+        return []
+    roles = data.get("language", {})
+    subject, destination = roles.get("subject"), roles.get("destination")
+    if not subject or not destination or subject == destination:
+        return []
+    matches = data.get("matches", {})
+    pick = matches.get("subject", {})
+    if pick.get("status") != "uncertain":
+        return []
+    regions = data["regions"]
+    if not any(r.get("finger_obstacle") and r.get("depth_contact") for r in regions):
+        return []
+    supported = [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
+    ]
+    return [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p not in supported
+    ]
+
+
 def actions(request, *, rejected=None):
     data = request["view"]["data"]
     result = {}
     memory = request.get("memory")
+    destination = _destination_contacts(data) if memory is not None else []
+    unverified = _unverified_substitutes(data) if memory is not None else []
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -117,6 +184,15 @@ def actions(request, *, rejected=None):
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
     allowed = {}
+    inspect = (
+        memory is not None
+        and feedback.narrow_stop(data)
+        and (data.get("carried") or data.get("identity") is not None)
+        and data["remaining"] >= 2
+    )
+    if inspect:
+        # Keep the jaw setpoint. The next frame must stand on its own.
+        result["observe"] = dict(skill="wait", args=dict(steps=1))
     if memory is not None and data["remaining"] < 5:
         result["wait"]["args"]["steps"] = max(1, data["remaining"])
         result["observe"] = dict(skill="wait", args=dict(steps=1))
@@ -127,8 +203,14 @@ def actions(request, *, rejected=None):
         if memory is not None:
             load = compact.hold_state(data)
             why = None
-            if action["skill"] == "grasp" and load in {"supported", "uncertain"}:
+            if inspect and action["skill"] != "wait":
+                why = "inspect_retention"
+            elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
+            elif action["skill"] == "grasp" and action["args"] in destination:
+                why = "destination_conflict"
+            elif action["skill"] == "grasp" and action["args"] in unverified:
+                why = "unverified_substitute"
             elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 why = "no_load_signal"
             elif feedback.outside(data, action):
@@ -158,19 +240,34 @@ def actions(request, *, rejected=None):
         if rejected is not None:
             rejected["open"] = "unguarded_drop"
     # A successful relative motion can still consume every remaining decision.
-    # Leave the repeated direction and recently visited positions out for one
-    # choice only if a feasible grasp is available. Compare measured centres,
-    # not action signs: a partial move may not have reached its setpoint.
+    # A shrinking, visually supported load is especially vulnerable to repeated
+    # translations. Preserve inspection and release choices, never auto-drop.
     history = request.get("history", [])
-    if (
+    recent_moves = (
         memory is not None
         and len(history) >= 2
+        and all(h["action"]["skill"] == "move" and "before" in h for h in history[-2:])
+    )
+    open_probe = (
+        recent_moves
         and data["opening_mm"] >= 70
+        and any(a["skill"] == "grasp" for a in allowed.values())
+        and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
+    )
+    fragile = (
+        recent_moves
+        and 5 < data["opening_mm"] < 70
+        and (data.get("identity") or {}).get("status") == "supported"
+        and data.get("language", {}).get("destination")
+        and any(a["skill"] == "release" for a in allowed.values())
+        and data["opening_mm"] <= history[-1]["before"]["opening_mm"]
+        <= history[-2]["before"]["opening_mm"] < 70
+        and data["opening_mm"] < history[-2]["before"]["opening_mm"]
+    )
+    if (
+        (open_probe or fragile)
         and (data.get("execution") or {}).get("status") == "reached"
         and len(allowed) >= 3
-        and any(a["skill"] == "grasp" for a in allowed.values())
-        and all(h["action"]["skill"] == "move" for h in history[-2:])
-        and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     ):
         visited = [h["before"]["xyz_mm"] for h in history[-2:] if "xyz_mm" in h["before"]]
         for key, act in list(allowed.items()):
@@ -181,7 +278,9 @@ def actions(request, *, rejected=None):
             if repeat or any(math.dist(endpoint, old) <= 10 for old in visited):
                 del allowed[key]
                 if rejected is not None:
-                    rejected[key] = "repeated_open_probe" if repeat else "recent_viewpoint"
+                    rejected[key] = "recent_viewpoint"
+                    if repeat:
+                        rejected[key] = "shrinking_load_gap" if fragile else "repeated_open_probe"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
@@ -253,6 +352,8 @@ def prepare(stage, request):
         context["appearance"] = data.get("identity", {}).get("status", "unknown")
         m = request["memory"]
         context["failures"] = [e["suspect"] for e in m["failures"]]
+        if feedback.narrow_stop(data):
+            context["previous"] = "transport_gap_unverified"
         context["recalled"] = m["recalled"]
     keys = ["first", "second"] if stage == "proposal" else ["first"]
     if stage == "selection":

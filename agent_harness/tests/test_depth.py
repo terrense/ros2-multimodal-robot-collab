@@ -50,6 +50,103 @@ def test_depth_recovers_oblique_contact_and_yaw_from_blank_rgb():
     assert protocol.parse(json.dumps(data, allow_nan=False)) == data
 
 
+def test_follow_uses_only_selected_cap_with_consistent_recent_motion():
+    initial = scene()
+    _, cap = depth.add_contacts(initial, [])[0]
+    point = cap["depth_contact"]
+    assert depth.ContactTrack.start({}, point) is None
+    assert depth.ContactTrack.start(initial, dict(point, u=point["u"] + 2)) is None
+    track = depth.ContactTrack.start(initial, point)
+    for tick in range(3, 24, 3):
+        track.observe(tick, scene(center=(0.035, -0.03 + 0.001 * tick)))
+        if tick < 12:
+            assert track.motion(tick) is None
+    pos, velocity = track.motion(21)
+    np.testing.assert_allclose(pos, [35, -9], atol=2)
+    np.testing.assert_allclose(velocity, [0, 1], atol=0.16)
+    assert track.motion(28) is None
+    track.observe(24, {})
+    assert track.motion(24) is None
+
+
+def test_stationary_or_ambiguous_cap_does_not_start_following(monkeypatch):
+    initial = scene()
+    _, cap = depth.add_contacts(initial, [])[0]
+    track = depth.ContactTrack(cap)
+    for tick in range(3, 24, 3):
+        track.observe(tick, initial)
+    assert track.motion(21) is None
+    monkeypatch.setattr(depth, "_caps", lambda s: [((), cap), ((), cap)])
+    track.observe(24, initial)
+    assert track.lost
+
+
+@pytest.mark.parametrize("yaw", [0, 90, -45])
+def test_finger_strip_uses_local_jaw_axes_and_rejects_speckle(yaw):
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    points = np.array([[[u * c - 45 * s, u * s + 45 * c, 35] for u in range(-8, 9, 2)]])
+    assert depth._finger_obstacle(points, (0, 0), yaw, 21, 40)
+    assert not depth._finger_obstacle(points, (0, 0), yaw + 90, 21, 40)
+    assert not depth._finger_obstacle(points[:, :3], (0, 0), yaw, 21, 40)
+    for z in (0, 250, np.nan):
+        points[:, :, 2] = z
+        assert not depth._finger_obstacle(points, (0, 0), yaw, 21, 40)
+
+
+def test_new_obstacle_interrupts_before_descent_and_closure(monkeypatch):
+    from agent_harness.manipulation.arm import Arm
+
+    data = scene(yaw=0)
+    _, cap = depth.add_contacts(data, [])[0]
+    action = dict(skill="grasp", args=cap["depth_contact"])
+    data["pos"][0] = -0.14
+    arm = Arm()
+    motion = arm.execute(data, action, remaining=150)
+    cmd = next(motion)
+    monkeypatch.setattr(depth, "_caps", lambda s: [((), dict(cap, finger_obstacle=True))])
+    for _ in range(1, 8):
+        assert cmd[-1] < 0
+        data["pos"][0] += 0.01
+        try:
+            cmd = motion.send(data)
+        except StopIteration:
+            break
+    receipt = arm.receipt()
+    assert receipt["finger_obstacle"] and receipt["steps"] == 6
+    assert receipt["status"] == "blocked" and receipt["stage"] == "transit"
+    assert "jaw" not in receipt
+
+
+def test_contact_follow_reaches_updated_pose_and_still_requires_a_load():
+    from agent_harness.manipulation.arm import Arm
+
+    def sensors(tick):
+        return scene(center=(0.035, -0.03 + 0.001 * tick), yaw=0)
+
+    arm = Arm()
+    s = sensors(0)
+    s["pos"] = np.array([-0.14, -0.03, 0.26])
+    _, cap = depth.add_contacts(s, [])[0]
+    action = dict(skill="grasp", args=cap["depth_contact"])
+    motion = arm.execute(s, action, remaining=150)
+    cmd = next(motion)
+    for t in range(1, 151):
+        p = s["pos"] + np.clip(0.05 * cmd[:3], -0.010, 0.010)
+        s = sensors(t)
+        s["pos"] = p
+        if cmd[-1] == 1:
+            s["opening"] = 0
+        try:
+            cmd = motion.send(s)
+        except StopIteration:
+            break
+    report = arm.receipt()
+    assert report["stage"] == "close" and report["status"] == "empty_closure"
+    assert report["track_samples"] >= 5 and report["correction_mm"][1] > 30
+    assert abs(report["actual_mm"][1] - (-30 + t - 13)) <= 6
+    assert report["steps"] == t
+
+
 def test_absent_and_empty_depth_preserve_rgb():
     s = scene()
     s.pop("depth_m")

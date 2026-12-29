@@ -106,6 +106,7 @@ class Session:
         data, _ = rgb.observe(s)
         data.update(
             instruction=self.instruction,
+            depth_available=s.get("depth_m") is not None,
             xyz_mm=mm(s),
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
@@ -116,12 +117,15 @@ class Session:
                 stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
             )
         self.observer.enrich(s, data)
+        avoided = grounding._destination_contacts(data)
         self.log(
             "observe",
             regions=len(data["regions"]),
             depth_available=s.get("depth_m") is not None,
             depth_contacts=sum("depth_contact" in r for r in data["regions"]),
+            obstructed_regions=sum(bool(r.get("finger_obstacle")) for r in data["regions"]),
             graspable_regions=sum(bool(r.get("grasp_hypotheses")) for r in data["regions"]),
+            destination_conflicts=len(avoided),
             opening_mm=data["opening_mm"],
             matches={
                 k: (v["status"], v.get("best_id")) for k, v in data.get("matches", {}).items()

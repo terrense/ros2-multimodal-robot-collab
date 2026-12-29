@@ -47,6 +47,112 @@ def test_free_mentions_require_visible_text():
         g.queries(text, '{"subject":"cog","destination":"shelf","pose":1}')
 
 
+def test_distinct_receiving_region_does_not_become_the_only_pick():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    receiver = data["regions"][0]
+    subject = dict(receiver, id=3, grasp_hypotheses=[])
+    data["regions"].append(subject)
+    data["language"] = {"subject": "amber cog", "destination": "shelf"}
+    data["matches"] = {
+        "subject": dict(status="candidate", best_id=3),
+        "destination": dict(status="candidate", best_id=7),
+    }
+    refused = {}
+    menu = g.actions(request, rejected=refused)
+    assert len(menu) >= 2 and not any(a["skill"] == "grasp" for a in menu.values())
+    assert refused["angle1_7"] == refused["grasp_7"] == "destination_conflict"
+    data["opening_mm"] = 31
+    assert "release_7" in g.actions(request)
+    data["opening_mm"] = 78
+    subject["grasp_hypotheses"] = receiver["grasp_hypotheses"][:1]
+    assert "grasp_7" in g.actions(request)
+    assert "angle1_7" not in g.actions(request)
+    data["matches"]["subject"]["status"] = "uncertain"
+    assert "angle1_7" in g.actions(request)
+    data["depth_available"] = True
+    receiver["depth_contact"] = receiver["grasp_hypotheses"][0]
+    assert "angle1_7" not in g.actions(request)
+    assert "grasp_7" in g.actions(request)
+    data["matches"]["subject"] = dict(status="candidate", best_id=7)
+    assert "angle1_7" in g.actions(request)
+
+
+@pytest.mark.parametrize("phase, cause", [("close", "empty_closure"), ("lift", "lift_gap_lost")])
+def test_ambiguous_gap_is_resolved_by_execution_phase(phase, cause):
+    start, end = frame(), frame()
+    act = g.actions(reason.public([], start, True))["grasp_7"]
+    end["seq"] = 1
+    end["data"].update(
+        opening_mm=4,
+        execution=dict(skill="grasp", stage=phase, status="empty_closure",
+                       transport_gap_lost=phase == "lift", lift_z_gap_mm=[[31, 34], [86, 4]]),
+        xyz_mm=[0, 0, 86],
+    )
+    prefix = [dict(frame=start, action=act, options=[act])]
+    memory = recovery.prepare(prefix, end)
+    assert memory["failures"][-1]["suspect"] == cause
+    assert not memory["accepted"]
+    request = reason.public(prefix, end, True)
+    assert "grasp_7" not in g.actions(request)
+    report = g.feedback.explain(request)
+    if phase == "lift":
+        assert report["initial_lift_gap_mm"] == 34
+        assert report["rise_before_gap_loss_mm"] == 55
+    else:
+        assert "rise_before_gap_loss_mm" not in report
+
+
+@pytest.mark.parametrize("gap", [1, 5])
+def test_narrow_guarded_move_does_not_certify_a_drop(gap):
+    start, end = frame(), frame()
+    start["data"].update(opening_mm=8, hand_pixels=350, carried=True)
+    act = g.actions(reason.public([], start, True))["move_x+"]
+    end["seq"] = 1
+    end["data"].update(
+        opening_mm=gap, carried=True, hand_pixels=350,
+        execution=dict(skill="move", stage="move", status="empty_closure",
+                       guarded_move=True, transport_gap_lost=True, opening_mm=gap),
+    )
+    prefix = [dict(frame=start, action=act, options=[act])]
+    request = reason.public(prefix, end, True)
+    assert request["memory"]["failures"][-1]["suspect"] == "transport_gap_unverified"
+    assert not request["memory"]["accepted"]
+    assert g.compact.hold_state(end["data"]) == "uncertain"
+    assert g.feedback.explain(request)["retention"] == "uncertain"
+    assert set(g.actions(request)) == {"observe", "wait"}
+    end["data"]["execution"]["guarded_move"] = False
+    assert not g.feedback.narrow_stop(end["data"])
+
+
+def test_blocked_depth_does_not_redirect_unresolved_pick_to_an_unrelated_outline():
+    req = reason.public([], frame(), True)
+    d = req["view"]["data"]
+    d.update(depth_available=True, language={"subject": "part", "destination": "shelf"},
+             matches={"subject": dict(status="uncertain")})
+    region = d["regions"][0]
+    blocked = dict(region, id=3, finger_obstacle=True,
+                   depth_contact=dict(u=500, v=400, height=25, yaw=0), grasp_hypotheses=[])
+    d["regions"].append(blocked)
+    rejected = {}
+    menu = g.actions(req, rejected=rejected)
+    assert rejected["grasp_7"] == "unverified_substitute"
+    assert "wait" in menu and "move_x+" in menu
+    region["depth_contact"] = region["grasp_hypotheses"][0]
+    assert "grasp_7" in g.actions(req) and "angle1_7" not in g.actions(req)
+    region["stereo_confidence"] = 45
+    assert "angle1_7" in g.actions(req)
+    region["stereo_confidence"] = 0
+    blocked["finger_obstacle"] = False
+    assert "angle1_7" in g.actions(req)
+    blocked["finger_obstacle"] = True
+    d["matches"]["subject"] = dict(status="candidate", best_id=7)
+    assert "angle1_7" in g.actions(req)
+    d["matches"]["subject"] = dict(status="uncertain")
+    d["depth_available"] = False
+    assert "angle1_7" in g.actions(req)
+
+
 def test_disjoint_proposals_and_model_final_say():
     request = reason.public([], frame(), True)
     actions = g.actions(request)
@@ -64,6 +170,25 @@ def test_disjoint_proposals_and_model_final_say():
     ]:
         with pytest.raises(ValueError):
             g.expand(stage, request, reply)
+
+
+def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    data.update(opening_mm=8, identity={"status": "supported"},
+                execution={"skill": "move", "status": "reached"},
+                language={"destination": "shelf"})
+    move = g.actions(request)["move_x+"]
+    request["history"] = [
+        dict(before=dict(opening_mm=10, xyz_mm=[-120, 0, 223]), action=move),
+        dict(before=dict(opening_mm=9, xyz_mm=[-60, 0, 223]), action=move),
+    ]
+    rejected = {}
+    choices = g.actions(request, rejected=rejected)
+    assert rejected["move_x+"] == "shrinking_load_gap"
+    assert "release_7" in choices and "wait" in choices
+    data["opening_mm"] = 10
+    assert "move_x+" in g.actions(request)
 
 
 @pytest.mark.parametrize("status", ["mismatch", "uncertain"])
