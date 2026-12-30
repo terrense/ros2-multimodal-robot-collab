@@ -40,6 +40,7 @@ class Arm:
         self.yaw = 0
         self._report = {}
         self._track = None
+        self._requested_label = self._last_label = None
 
     def receipt(self):
         """Detached integer telemetry. 'reached' does not imply task success."""
@@ -81,12 +82,31 @@ class Arm:
         counts = self._report["stage_steps"]
         stage = self._report["stage"]
         counts[stage] = counts.get(stage, 0) + 1
+        if self._requested_label and stage == "descend" and self._report["skill"] == "grasp":
+            self._check_label(s)
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
+            if self._track.ambiguous:
+                self._report["track_ambiguous"] = True
+                raise _Stop("blocked")
             if stage in {"transit", "descend"} and self._track.obstructed >= 2:
                 self._report["finger_obstacle"] = True
                 raise _Stop("blocked")
         return s
+
+    def _check_label(self, s):
+        """Two consecutive reads during an aligned approach may veto closing."""
+        from .printed_label import read_digit
+
+        images = s.get("images")
+        aligned = np.linalg.norm(self._report["error_mm"][:2]) <= 15
+        seen = read_digit(images[1]) if aligned and images is not None and len(images) > 1 else None
+        if seen is not None and seen == self._last_label:
+            self._report["label_read_tick"] = self._report["steps"]
+            if seen != self._requested_label:
+                self._report["label_conflict"] = True
+                raise _Stop("blocked")
+        self._last_label = seen
 
     @staticmethod
     def _check_bounds(goal):
@@ -134,26 +154,29 @@ class Arm:
                 # Once the selected patch has a reliable velocity, stop
                 # chasing the original waypoint. Keep the same clearance.
                 tick = self._report["steps"]
-                estimate = self._track.motion(tick)
+                estimate = self._track.measured_motion(tick)
                 if estimate is not None:
-                    follow = tick, *estimate
+                    follow = estimate
                     self._report["track_start_tick"] = tick
                     self._report["track_samples"] = len(self._track.samples)
-                    self._report["velocity_um_per_tick"] = _millimetres(estimate[1])
+                    self._report["velocity_um_per_tick"] = _millimetres(estimate[2])
                     best, stale, stable = np.inf, 0, 0
             if follow is not None:
                 # A short lead covers the final settling samples and initial
                 # finger travel. Stop extrapolating through long occlusions.
                 tick = self._report["steps"]
-                current = self._track.motion(tick)
+                current = self._track.measured_motion(tick)
                 if current is not None:
-                    follow = tick, *current
+                    follow = current
                 self._follow = follow
                 stamp, center, velocity = follow
                 predicted = center + (tick - stamp + 3) * velocity
                 correction = predicted - self._track.samples[0][1:]
                 age = tick - stamp
-                shift = float(np.linalg.norm(correction))
+                # The absolute correction is still measured from the original
+                # pick. The descent guard can use a freshly verified hover fix.
+                delta = correction if self._descent_origin is None else predicted - self._descent_origin
+                shift = float(np.linalg.norm(delta))
                 if age > 18 or shift > 95:
                     # Keep correction_mm as the last accepted offset. The
                     # rejected request can hit either guard, or both.
@@ -194,7 +217,8 @@ class Arm:
                 and angle <= self.ROT_TOL
             )
             if placing:
-                if previous_pos is not None and np.linalg.norm(s["pos"] - previous_pos) > 0.003:
+                travel = s["pos"] - previous_pos if previous_pos is not None else np.zeros(3)
+                if np.linalg.norm(travel) > 0.003:
                     stable = 0
                 previous_pos = np.asarray(s["pos"]).copy()
             stable = stable + 1 if near else 0
@@ -232,6 +256,15 @@ class Arm:
                 self._report["extended_" + ("descent" if stage == "descend" else stage)] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
+            if placing and stage in {"transit", "move"}:
+                # Brake a moving load before the pose gate. Subtract up to
+                # two measured steps along the approach, never more than
+                # 10 mm or the residual itself. Never accelerate a retreat.
+                distance_left = float(np.linalg.norm(dp))
+                if distance_left > 0:
+                    toward = float(np.dot(travel, dp)) / distance_left
+                    brake = min(0.010, distance_left, 2 * max(0, toward))
+                    dp = dp * (1 - brake / distance_left)
             if stage == "descend" and not placing:
                 # At 50 mm per full OSC command, gain 36 can request 1.8 times
                 # the remaining displacement. Taper to 0.9 near contact. Keep
@@ -385,16 +418,16 @@ class Arm:
         follow = self._follow
         if grasp:
             tick = self._report["steps"]
-            measured = self._track.motion(tick) if self._track is not None else None
+            measured = self._track.measured_motion(tick) if self._track is not None else None
             if follow is not None:
                 # Transit already settled against the moving pose. Preserve
                 # the same observation age through a brief occlusion.
                 goal[:2] = hover[:2]
             elif measured is not None:
-                center, velocity = measured
+                _, _, velocity = measured
                 self._report["track_samples"] = len(self._track.samples)
                 self._report["velocity_um_per_tick"] = _millimetres(velocity)
-                follow = tick, center, velocity
+                follow = measured
                 # Recenter at full clearance before descending.
                 s = yield from self.target(
                     s, hover, stage="transit", reserve=reserve, grip=transit_grip, follow=follow
@@ -415,6 +448,18 @@ class Arm:
                     )
             if self._report["opening_mm"] < self.OPEN_MM:
                 raise _Stop("open_unconfirmed")
+            if follow is not None:
+                # Exactly one handoff after reaching hover. Never renew the
+                # reference while descending, extrapolating or retrying.
+                tick = self._report["steps"]
+                self._descent_origin = self._track.descent_reference(tick)
+                if self._descent_origin is not None:
+                    prior = self._track.samples[0][1:]
+                    self._report.update(
+                        track_handoff_tick=tick,
+                        track_handoff_age=tick - self._track.samples[-1][0],
+                        track_handoff_mm=round(float(np.linalg.norm(self._descent_origin - prior))),
+                    )
         # A release height can coincide exactly with the transit waypoint.
         # In that case the very same target has just passed the checks above.
         if grasp or not np.array_equal(hover, goal):
@@ -432,7 +477,7 @@ class Arm:
             raise _Stop("empty_closure")
         yield from self.target(s, [x, y, lift_z], stage="lift")
 
-    def execute(self, s, action, remaining=None):
+    def execute(self, s, action, remaining=None, *, requested_label=None):
         """Yield bounded 7D OSC controls for one skill, consuming only fresh public sensors.
 
         Pass a positive remaining control horizon when known. A rejected action
@@ -442,7 +487,10 @@ class Arm:
         if remaining is not None and (type(remaining) is not int or remaining < 1):
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
+        self._last_label = None
+        self._requested_label = requested_label
         self._track = None
+        self._descent_origin = None
         self._follow = None
         self._report = dict(
             skill=action["skill"],

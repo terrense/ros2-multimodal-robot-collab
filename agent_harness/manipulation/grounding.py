@@ -58,24 +58,30 @@ class Observer:
         self.receiver = self.offset = None
         self.landmark = None
 
-    def remember(self, sensors, data, action):
+    def remember(self, sensors, data, action, *, refined_region=None):
         if action["skill"] == "grasp":
             self.reference = None
             self.identity = None
             self.receiver = self.offset = None
             a = action["args"]
             for region in data["regions"]:
-                if a in region.get("grasp_hypotheses", []):
+                if a in region.get("grasp_hypotheses", []) or region["id"] == refined_region:
                     self.reference = (sensors, region)
                     destination = data.get("matches", {}).get("destination", {})
-                    if destination.get("spatial") and region.get("grasp_mode") == "edge":
+                    from . import contact_proposal
+
+                    refined_rim = region["id"] == refined_region and contact_proposal.rim(region)
+                    if destination.get("spatial") and (region.get("grasp_mode") == "edge" or refined_rim):
                         from . import rig
 
                         self.receiver = next(
                             (r for r in data["regions"] if r["id"] == destination["best_id"]), None
                         )
                         xyz = rig.locate_mm(a["u"], a["v"], a["height"])
-                        self.offset = [xyz[j] - region["xyz_mm"][j] for j in (0, 1)]
+                        center = region["xyz_mm"]
+                        if refined_rim:
+                            center = rig.locate_mm(region["u"], region["v"], a["height"])
+                        self.offset = [xyz[j] - center[j] for j in (0, 1)]
                     break
         # Sending an open or transport request is not evidence of release.
         # Preserve appearance until an actual aperture reading refutes a load.
@@ -221,6 +227,9 @@ def actions(request, *, rejected=None):
         and 5 < data["opening_mm"] < 70
     )
     if memory is not None:
+        entry = feedback.high_entry(data)
+        if entry is not None:
+            result["enter_workspace"] = entry
         footprint = feedback.footprint(request)
         if footprint is not None:
             result["grasp_previous_site"] = footprint
@@ -260,6 +269,10 @@ def actions(request, *, rejected=None):
                 why = "inspect_retention"
             elif initial_conflict and action["skill"] in {"open", "close", "release"}:
                 why = "initial_load_unverified"
+            elif action["skill"] == "open" and data["opening_mm"] >= 70 and (
+                data.get("execution") or {}
+            ).get("skill") == "open":
+                why = "already_open"
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
@@ -335,18 +348,19 @@ def actions(request, *, rejected=None):
         )
         and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     )
-    fragile = (
+    carrying = (
         recent_moves
         and 5 < data["opening_mm"] < 70
         and (data.get("identity") or {}).get("status") == "supported"
         and data.get("language", {}).get("destination")
         and any(a["skill"] == "release" for a in allowed.values())
+        and all(5 < h["before"]["opening_mm"] < 70 for h in history[-2:])
         and data["opening_mm"] <= history[-1]["before"]["opening_mm"]
-        <= history[-2]["before"]["opening_mm"] < 70
-        and data["opening_mm"] < history[-2]["before"]["opening_mm"]
+        <= history[-2]["before"]["opening_mm"]
     )
+    fragile = carrying and data["opening_mm"] < history[-2]["before"]["opening_mm"]
     if (
-        (open_probe or fragile)
+        (open_probe or carrying)
         and (data.get("execution") or {}).get("status") == "reached"
         and len(allowed) >= 3
     ):
@@ -366,7 +380,10 @@ def actions(request, *, rejected=None):
                 if rejected is not None:
                     rejected[key] = "recent_viewpoint"
                     if repeat:
-                        rejected[key] = "shrinking_load_gap" if fragile else "repeated_open_probe"
+                        rejected[key] = (
+                            "shrinking_load_gap" if fragile else
+                            "repeated_loaded_move" if carrying else "repeated_open_probe"
+                        )
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
@@ -388,6 +405,8 @@ def visual_option(request, choices):
     """One additional semantic hypothesis. It cannot replace a model proposal."""
     if "memory" not in request:
         return None
+    if "enter_workspace" in choices:
+        return "enter_workspace"
     d = request["view"]["data"]
     candidates = []
     for role, skill in (("subject", "grasp"), ("destination", "release")):
@@ -407,7 +426,36 @@ def visual_option(request, choices):
     return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
 
-def prepare(stage, request):
+def pick_contrast(data, names, branches):
+    """Expose a conflict between a weak pinch and a different visible subject.
+
+    Geometry cannot establish identity. Never use it to break a semantic tie,
+    remove an action or replace the model's selection.
+    """
+    matches = data.get("matches", {})
+    match = matches.get("subject", {})
+    key = match.get("best_id")
+    if (
+        match.get("status") != "candidate" or key is None
+        or key == matches.get("destination", {}).get("best_id")
+        or data.get("carried")
+    ):
+        return None
+    supported, conflicts = [], []
+    for name, branch in zip(names, branches, strict=True):
+        if branch["action"]["skill"] != "grasp":
+            continue
+        same = name == "contact_refined" or name.endswith("_" + str(key))
+        if same and branch["score"] >= 0:
+            supported.append(name)
+        elif not same and branch["score"] <= -2 and name.rsplit("_", 1)[-1].isdigit():
+            conflicts.append(name)
+    if supported and conflicts:
+        return dict(subject_region=key, plausible_picks=supported, weak_alternatives=conflicts)
+    return None
+
+
+def prepare(stage, request, *, refined=None):
     choices, evidence = menu(request)
     data = request["view"]["data"]
     context = dict(
@@ -417,9 +465,17 @@ def prepare(stage, request):
         previous=data.get("execution", {}).get("status", "none"),
         remaining=data["remaining"],
     )
+    if (data.get("execution") or {}).get("label_conflict") or any(
+        r.get("label_conflict") for r in data["regions"]
+    ):
+        context["previous"] = "different printed label at the last grasp, inspect another object"
     if request["history"]:
         context["last_action"] = request["history"][-1]["action"]
     if "memory" in request:
+        if "enter_workspace" in choices:
+            context["enter_workspace"] = dict(
+                reason="hand above reachable hover range", dz_mm=choices["enter_workspace"]["args"]["z"]
+            )
         receipt = feedback.explain(request)
         if receipt:
             context["last_motion"] = receipt
@@ -436,7 +492,7 @@ def prepare(stage, request):
             context["spatial_match"] = dict(
                 relation=data["relation"],
                 subject=data["matches"]["subject"]["best_id"],
-                destination=data["matches"]["destination"]["best_id"],
+                destination=data["matches"]["destination"].get("best_id"),
             )
         if data.get("aligned_destination"):
             context["observed_placement_candidate"] = "release_" + str(data["aligned_destination"])
@@ -451,6 +507,9 @@ def prepare(stage, request):
         context["recalled"] = m["recalled"]
     keys = ["first", "second"] if stage == "proposal" else ["first"]
     if stage == "selection":
+        if refined is not None:
+            choices["contact_refined"] = refined
+            context["contact_refined"] = "new local pinch on the matched subject after geometry checks"
         comparison = request["comparison"]
         proposed = request["proposed"]
         names = [next(k for k, a in choices.items() if a == action) for action in proposed]
@@ -464,6 +523,10 @@ def prepare(stage, request):
                 dict(name=n, geometry=b["score"], cost=b["duration_steps"], note=b["outcome"])
                 for b, n in zip(alts, names, strict=True)
             ]
+            if "memory" in request:
+                contrast = pick_contrast(data, names, alts)
+                if contrast:
+                    context["pick_comparison"] = contrast
     else:
         names = list(choices)
     context["shapes_by_id"] = {str(r["id"]): r["kind"] for r in data["regions"]}
@@ -480,6 +543,11 @@ def prepare(stage, request):
             " Evaluate the visual candidate alongside the other choices. Geometry scores "
             "do not measure identity. Choose for the named object and the observed load."
         )
+        if "pick_comparison" in context:
+            system += (
+                " Weak alternatives target a different region AND have poor grasp geometry. "
+                "Prefer a plausible pick on the subject unless stronger evidence contradicts it."
+            )
     if stage == "proposal":
         system += " Propose two different actions to accomplish the goal now. Use the visual matches if relevant."
         schema = {
@@ -506,9 +574,11 @@ def prepare(stage, request):
     return system, context, schema
 
 
-def expand(stage, request, reply):
+def expand(stage, request, reply, *, refined=None):
     obj = protocol.parse(reply)
     vocabulary = actions(request)
+    if stage == "selection" and refined is not None and refined in request.get("proposed", []):
+        vocabulary["contact_refined"] = refined
     keys = ["first", "second"] if stage == "proposal" else ["first"]
     if (
         not isinstance(obj, dict)

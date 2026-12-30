@@ -44,6 +44,10 @@ def outside(data, act):
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
     elif skill in ("grasp", "release"):
+        # Both skills require a horizontal hover no lower than the
+        # measured start. Do not offer a transit the arm has to reject.
+        if "xyz_mm" in data and data["xyz_mm"][2] > rig.LIMITS[2][1]:
+            return True
         goal = rig.locate_mm(a["u"], a["v"], a["height"])
         goal[2] = max(21, goal[2]) if skill == "grasp" else goal[2] + a["clearance"]
         if skill == "grasp" and any(
@@ -54,6 +58,23 @@ def outside(data, act):
     else:
         return False
     return any(p < lo or p > hi for p, (lo, hi) in zip(goal, rig.LIMITS, strict=True))
+
+
+def high_entry(data):
+    """Offer a vertical move from a high start, never through a load signal."""
+    if data["opening_mm"] < 70 or data.get("carried") or data.get("identity"):
+        return None
+    x, y, z = data["xyz_mm"]
+    maximum = rig.LIMITS[2][1]
+    if z <= maximum or any(
+        not lo + rig.XY_TOL_MM <= p <= hi - rig.XY_TOL_MM
+        for p, (lo, hi) in zip((x, y), rig.LIMITS[:2], strict=True)
+    ):
+        return None
+    dz = maximum - 2 * rig.XY_TOL_MM - z
+    if dz < -300:
+        return None
+    return dict(skill="move", args=dict(x=0, y=0, z=dz))
 
 
 def lower_bound(data, act):

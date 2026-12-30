@@ -36,6 +36,22 @@ def frame():
     )
 
 
+def test_high_start_uses_a_bounded_vertical_choice_before_a_horizontal_pick():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    data.update(xyz_mm=[0, 10, 555], execution={"skill": "open", "status": "reached"})
+    choices = g.actions(request)
+    assert choices["enter_workspace"]["args"] == dict(x=0, y=0, z=-165)
+    assert "open" not in choices and "grasp_7" not in choices
+    data["opening_mm"] = 28
+    assert "enter_workspace" not in g.actions(request)
+    data.update(opening_mm=80, xyz_mm=[0, 10, 701])
+    assert "enter_workspace" not in g.actions(request)
+    data["xyz_mm"] = [0, 10, 385]
+    assert "grasp_7" in g.actions(request)
+    assert "enter_workspace" not in g.actions(request)
+
+
 def test_free_mentions_require_visible_text():
     text = frame()["data"]["instruction"]
     assert g.queries(text, '{"subject":"the amber cog","destination":"shelf"}') == {
@@ -231,7 +247,7 @@ def test_disjoint_proposals_and_model_final_say():
             g.expand(stage, request, reply)
 
 
-def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks():
+def test_repeated_loaded_translation_requires_a_fresh_choice_on_stable_or_shrinking_gap():
     request = reason.public([], frame(), True)
     data = request["view"]["data"]
     data.update(opening_mm=8, identity={"status": "supported"},
@@ -248,6 +264,9 @@ def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks
     assert "release_7" in choices and "wait" in choices
     data["opening_mm"] = 10
     assert "move_x+" in g.actions(request)
+    request["history"][-1]["before"]["opening_mm"] = 10
+    assert "move_x+" not in g.actions(request, rejected=rejected)
+    assert rejected["move_x+"] == "repeated_loaded_move"
 
 
 @pytest.mark.parametrize("status", ["mismatch", "uncertain"])
@@ -268,3 +287,27 @@ def test_unconfirmed_identity_never_enters_positive_memory(status):
     e = recovery.prepare([dict(frame=x, action=act, options=[act])], y)
     assert e["suspect"] and not e["evidence"][0]["hold_supported"]
     assert not e["accepted"]
+
+
+def test_comparison_needs_agreement_of_two_independent_signals():
+    from agent_harness.manipulation.grounding import pick_contrast
+
+    data = {"matches": {"subject": {"best_id": 2, "status": "candidate"}}}
+    names = ["grasp_12", "move_x+", "rim_alt1_2"]
+    branches = [
+        {"action": {"skill": skill}, "score": score}
+        for skill, score in [("grasp", -2), ("move", 0), ("grasp", 0)]
+    ]
+    assert pick_contrast(data, names, branches) == dict(
+        subject_region=2, plausible_picks=["rim_alt1_2"], weak_alternatives=["grasp_12"]
+    )
+    names[2] = "contact_refined"
+    assert pick_contrast(data, names, branches)["plausible_picks"] == ["contact_refined"]
+    branches[0]["score"] = -1
+    assert pick_contrast(data, names, branches) is None
+    branches[0]["score"] = -2
+    data["matches"]["subject"]["status"] = "uncertain"
+    assert pick_contrast(data, names, branches) is None
+    data["matches"]["subject"]["status"] = "candidate"
+    data["matches"]["destination"] = {"best_id": 2}
+    assert pick_contrast(data, names, branches) is None

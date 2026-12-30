@@ -152,6 +152,22 @@ def test_view_change_cannot_hide_lost_grip():
     assert next(arm.execute(sample(5), move, remaining=15))[0] == pytest.approx(0.72)
 
 
+def test_loaded_transit_brakes_only_on_approach_without_accepting_an_overshoot():
+    arm = Arm()
+    drive(arm, "close", sample(80), lambda *_: 24)
+    move = dict(skill="move", args=dict(x=30, y=0, z=0))
+    motion = arm.execute(sample(24), move, remaining=20)
+    assert next(motion)[0] == pytest.approx(0.54)
+    assert motion.send(sample(24, (0.012, 0, 0.225)))[0] == pytest.approx(0.144)
+    assert motion.send(sample(24, (0.022, 0, 0.225)))[0] == pytest.approx(0)
+    assert motion.send(sample(24, (0.019, 0, 0.225)))[0] == pytest.approx(0.198)
+    motion.send(sample(24, (0.027, 0, 0.225)))
+    motion.send(sample(24, (0.034, 0, 0.225)))
+    with pytest.raises(StopIteration):
+        motion.send(sample(24, (0.033, 0, 0.225)))
+    assert arm.receipt()["status"] == "reached"
+
+
 def test_final_descent_damps_overshoot_and_still_demands_two_in_tolerance_samples():
     arm = Arm()
     arm._budget = 20
