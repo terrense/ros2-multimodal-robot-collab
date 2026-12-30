@@ -110,6 +110,23 @@ def _anchors(request):
     d = request["view"]["data"]
     allowed = grounding.actions(request)
     ordered = sorted(allowed.items(), key=lambda pair: -_rank(d, *pair))
+    # Change the representative of a silhouette only when the current frame
+    # offers a checked alternative. Preserve ranking between distinct objects.
+    if misses := feedback.recent_misses(request):
+        slots = {}
+        for i, (key, action) in enumerate(ordered):
+            if (
+                action["skill"] == "grasp" and _id(key) is not None
+                and feedback.finger_margin(action["args"]) >= 0
+            ):
+                slots.setdefault(_id(key), []).append(i)
+        for indices in slots.values():
+            ranked = sorted(
+                (ordered[i] for i in indices),
+                key=lambda pair: feedback.similar_contact(misses, pair[1]),
+            )
+            for i, pair in zip(indices, ranked, strict=True):
+                ordered[i] = pair
     anchors = {}
     for key, action in ordered:
         region = _id(key)
@@ -178,6 +195,11 @@ def context(request, anchors):
         info["stalled_hover_xy_mm"] = missed
     if stops := request["memory"].get("vertical_stops"):
         info["vertical_stops"] = stops
+    if misses := feedback.recent_misses(request):
+        info["recent_contacts_without_load"] = misses
+        for name, entry in info["anchors"].items():
+            if feedback.similar_contact(misses, anchors[name][1]):
+                entry["repeats_contact"] = True
     if hint := grounding.recovery_hint(request):
         info["recovery"] = hint
     if old:
@@ -200,7 +222,7 @@ def context(request, anchors):
     return info
 
 
-def compile_tool(request, anchors, reply):
+def compile_tool(request, anchors, reply, *, fixed=False):
     fields = _schema(list(anchors))["properties"]
     obj = protocol.parse(reply)
     if not isinstance(obj, dict) or set(obj) != set(fields) or not isinstance(obj["tool"], str):
@@ -217,6 +239,8 @@ def compile_tool(request, anchors, reply):
         raise ValueError("unknown anchor")
     region, base = anchors[name]
     dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
+    if fixed and (name in {"translate", "turn"} or any((dx, dy, dz, turn))):
+        raise ValueError("revision requires an unmodified anchor")
     if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
         if compact.redundant_jaw(request, base):
             raise ValueError("redundant jaw command")
@@ -300,6 +324,34 @@ def compile_tool(request, anchors, reply):
     return region, action
 
 
+def _separate_motion(request, anchors, reply):
+    """Offer the named component of an accidentally combined motion for review.
+
+    The full request has already failed. Neither component can be dispatched
+    here, and the comparison must see the actual geometry of the new option.
+    """
+    if not isinstance(reply, dict) or reply.get("tool") not in ("turn", "translate"):
+        return None
+    fields = _schema(list(anchors))["properties"]
+    if set(reply) != set(fields):
+        return None
+    for key in ("dx", "dy", "dz", "dyaw"):
+        value = reply[key]
+        if type(value) is not int or not fields[key]["minimum"] <= value <= fields[key]["maximum"]:
+            return None
+    if not reply["dyaw"] or not any(reply[k] for k in ("dx", "dy", "dz")):
+        return None
+    clean = (
+        dict(reply, dyaw=0)
+        if reply["tool"] == "translate"
+        else dict(reply, dx=0, dy=0, dz=0)
+    )
+    try:
+        return compile_tool(request, anchors, json.dumps(clean))
+    except ValueError:
+        return None
+
+
 def propose(model, request):
     anchors, ordered = _anchors(request)
     prompt = (
@@ -328,19 +380,42 @@ def propose(model, request):
         prompt += " turn rotates in place by signed dyaw of 5 to 30 degrees. Set dx,dy,dz to zero."
     if request["view"]["data"].get("depth_available"):
         prompt += " Depth-tracked picks require zero offsets."
+    if "recent_contacts_without_load" in info:
+        prompt += (
+            " Avoid repeats_contact. Change the grasp site or jaw angle on the intended object,"
+            " or inspect again. Switching between pick and pinch alone repeats contact."
+        )
     schema = _schema(list(anchors))
+    separate = None
     for attempt in range(2):
         raw = model.call("proposal", prompt, info, schema)
         try:
-            rid, first = compile_tool(request, anchors, raw)
+            rid, first = compile_tool(request, anchors, raw, fixed=bool(attempt))
             break
         except ValueError as exc:
             model.log("tool_rejected", reason=str(exc)[:70])
             if attempt:
                 return None
-            info["revise"] = str(exc)[:70]
-            if "recovery" not in info:
-                schema = retry_schema(anchors, raw, request["view"]["data"])
+            schema = retry_schema(anchors)
+            names = schema["properties"]["tool"]["enum"]
+            info = dict(
+                info, revise=str(exc)[:70], tools=names,
+                moves_mm={
+                    k: anchors[k][1]["args"] for k in names if anchors[k][1]["skill"] == "move"
+                },
+            )
+            try:
+                rejected = protocol.parse(raw)
+            except ValueError:
+                rejected = None
+            if isinstance(rejected, dict) and rejected.get("tool") in list(anchors):
+                info["rejected_tool"] = rejected["tool"]
+                separate = _separate_motion(request, anchors, rejected)
+            prompt = (
+                "The proposed arguments were rejected. Choose one current tool as listed."
+                " All four offsets must be zero, including for a listed move."
+                " Avoid repeating a failed contact. Inspect when uncertain."
+            )
     options, ids = [first], [rid]
     origin = "anchor" if any(a == first for _, a in ordered) else "metric"
     d = request["view"]["data"]
@@ -363,6 +438,18 @@ def propose(model, request):
         if probe := grounding.recovery_option(request, choices):
             options.append(choices[probe])
             ids.append(None)
+    # A continuous proposal can shift a revised anchor back into a recent
+    # miss. Keep the checked revision in the comparison if a slot remains.
+    misses = info.get("recent_contacts_without_load")
+    if rid is not None and len(options) < 3 and feedback.similar_contact(misses, first):
+        mode = "pinch" if first["args"].get("lift") == 0 else "pick"
+        alternative = anchors[f"{mode}_{rid}"][1]
+        if (
+            alternative not in options and not feedback.similar_contact(misses, alternative)
+            and feedback.finger_margin(alternative["args"]) >= 0
+        ):
+            options.append(alternative)
+            ids.append(rid)
     # An independent language judgment may disagree with the metric proposal.
     # Compare the two end states at the same checked site, without replacing
     # a model-proposed offset or changing a depth measurement.
@@ -375,6 +462,12 @@ def propose(model, request):
                 options.append(pinch)
                 ids.append(_id(key))
             break
+    if separate is not None and len(options) < 3:
+        separate_id, motion = separate
+        if motion not in options:
+            options.append(motion)
+            ids.append(separate_id)
+            model.log("motion_component", skill=motion["skill"], index=len(options) - 1)
     for key, action in ordered:
         if len(options) >= 3:
             break
@@ -395,25 +488,11 @@ def propose(model, request):
     return Plan(request["view"], options, ids, origin)
 
 
-def retry_schema(anchors, raw, data):
-    try:
-        reply = protocol.parse(raw)
-    except ValueError:
-        return _schema(list(anchors))
-    name = reply.get("tool") if isinstance(reply, dict) else None
-    if not isinstance(name, str) or name not in anchors:
-        return _schema(list(anchors))
-    if name == "translate":
-        names, locked = [name], ["dyaw"]
-    elif name == "turn":
-        names, locked = [name], ["dx", "dy", "dz"]
-    elif anchors[name][1]["skill"] == "grasp" and not data.get("depth_available"):
-        return _schema(list(anchors))
-    else:
-        names = [key for key in anchors if key not in {"translate", "turn"}]
-        locked = ["dx", "dy", "dz", "dyaw"]
+def retry_schema(anchors, raw=None, data=None):
+    """Retry within the checked menu. A zero-vector translate is never valid."""
+    names = [key for key in anchors if key not in {"translate", "turn"}]
     schema = _schema(names)
-    for key in locked:
+    for key in ("dx", "dy", "dz", "dyaw"):
         schema["properties"][key] = {"type": "integer", "enum": [0]}
     return schema
 
@@ -423,6 +502,7 @@ def select(model, request, plan):
         raise ValueError("stale or substituted physical choice")
     d = request["view"]["data"]
     branches = (request.get("comparison") or {}).get("branches")
+    misses = feedback.recent_misses(request)
     items = []
     for i, (a, rid) in enumerate(zip(plan.options, plan.ids, strict=True)):
         item = _description(a, rid)
@@ -434,6 +514,8 @@ def select(model, request, plan):
         if a["skill"] == "grasp":
             item["matches_subject"] = rid is not None and rid == _match(d, "subject")
             item["previous_failure_distance_mm"] = _retry_distance(d, a)
+            if misses:
+                item["repeats_contact"] = feedback.similar_contact(misses, a)
             pose = {k: v for k, v in a["args"].items() if k != "lift"}
             item["depth_measured"] = any(pose == r.get("depth_contact") for r in d["regions"])
         if a["skill"] == "release":
@@ -443,9 +525,10 @@ def select(model, request, plan):
     def order(i):
         item = items[i]
         distance = item.get("previous_failure_distance_mm")
+        repeated = item.get("repeats_contact", distance is not None and distance <= 10)
+        negative = item.get("fit", 0) < 0
         return (
-            distance is not None and distance <= 10,
-            item.get("fit", 0) < 0,
+            (negative, repeated) if misses else (repeated, negative),
             not item.get("depth_measured"),
             not item.get("matches_receiver"),
             not item.get("matches_subject"),

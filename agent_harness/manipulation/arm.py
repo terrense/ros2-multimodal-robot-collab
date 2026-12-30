@@ -42,13 +42,16 @@ class Arm:
         self._report = {}
         self._track = None
         self._requested_label = self._last_label = None
+        self._fixed_attitude = None
 
     def receipt(self):
         """Detached integer telemetry. 'reached' does not imply task success."""
         return deepcopy(self._report)
 
     def _orientation_error(self, s):
-        ref = Rotation.from_euler("z", self.yaw, degrees=True) * Rotation.from_quat([1, 0, 0, 0])
+        ref = self._fixed_attitude
+        if ref is None:
+            ref = Rotation.from_euler("z", self.yaw, degrees=True) * Rotation.from_quat([1, 0, 0, 0])
         return (ref * Rotation.from_quat(s["quat"]).inv()).as_rotvec()
 
     @staticmethod
@@ -71,8 +74,26 @@ class Arm:
         )
 
     def _stage(self, s, stage, goal):
+        if stage in {"move", "raise"} and s.get("absolute_pose_servo") is True:
+            # A translation in a calibrated pose interface has no implicit
+            # wrist target. Do not sweep through the camera's line of sight.
+            self._fixed_attitude = Rotation.from_quat(s["quat"])
+        else:
+            self._fixed_attitude = None
         self._report.update(stage=stage, target_mm=_millimetres(goal))
         self._read(s)
+
+    def visibility_tick(self):
+        """Account for a camera recovery tick without reading a fictitious gap."""
+        self._require(1)
+        self._report["steps"] += 1
+        stages = self._report["stage_steps"]
+        stages["visibility"] = stages.get("visibility", 0) + 1
+
+    def interrupt_for_visibility(self, s):
+        """The servo moved back to a verified viewpoint. Replan from this pose."""
+        self._read(s)
+        self._report.update(status="blocked", visibility_retreat=True)
 
     def _left(self):
         return np.inf if self._budget is None else self._budget - self._report["steps"]
@@ -345,6 +366,13 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
+            if s.get("absolute_pose_servo") is True:
+                # A positional servo can apply almost the full displacement
+                # in one sample. Never ask for 1.8 times the residual on a
+                # free move. Limit the *vector*, including diagonal motion.
+                cmd[:3] = dp * min(gain, 16)
+                cmd[:3] *= 0.36 / max(0.36, float(np.linalg.norm(cmd[:3])))
+                cmd[3:6] *= 0.30 / max(0.30, float(np.linalg.norm(cmd[3:6])))
             if placing and stage in {"transit", "move"} and min(initial_gap, gap) <= 12:
                 # A thin pinch has little measurable margin before the
                 # empty threshold. Bound lateral acceleration by *observed*

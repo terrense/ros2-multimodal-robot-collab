@@ -59,6 +59,76 @@ def repeats_descent(request, action):
     )
 
 
+def recent_misses(request):
+    """Short-lived RGB contact evidence for ranking, never an obstacle map.
+
+    A retreat or another unsuccessful grasp can separate two nearly identical
+    attempts. Join the last two public receipts to their measured endpoints,
+    without carrying over an image region ID or inferring what was touched.
+    """
+    frame = request["view"]
+    d = frame["data"]
+    last = d.get("execution") or {}
+    history = request.get("history", [])[-2:]
+    if (
+        not history or d.get("depth_available") or d.get("carried")
+        or (d.get("identity") or {}).get("status") in {"supported", "mismatch"}
+        or last.get("track_start_tick") is not None or last.get("transport_gap_lost")
+        or last.get("contact_only") or last.get("opening_mm") != d["opening_mm"]
+        or last.get("skill") != history[-1]["action"]["skill"]
+        or not last.get("actual_mm") or dist(last["actual_mm"], d["xyz_mm"]) > 3
+    ):
+        return []
+    evidence = request.get("memory", {}).get("evidence", [])
+    misses = []
+    for age, item in enumerate(reversed(evidence[-len(history):]), 1):
+        action = history[-age]["action"]
+        after = d if age == 1 else history[-1]["before"]
+        gap = after["opening_mm"]
+        if (
+            item.get("seq") != frame["seq"] - age or item.get("action") != action
+            or item.get("opening_mm") != gap or after.get("carried") or 5 < gap < 70
+        ):
+            break
+        if action["skill"] != "grasp":
+            if (
+                age == 1 and action["skill"] in {"move", "wait"}
+                and last.get("status") == "reached" and last.get("grip_changed") is False
+            ):
+                continue
+            break
+        status = item.get("suspect")
+        if not ((status == "blocked" and gap >= 70) or (status == "empty_closure" and gap <= 5)):
+            break
+        args = action["args"]
+        site = rig.locate_mm(args["u"], args["v"], args["height"])
+        end = after["xyz_mm"]
+        if age == 1:
+            stage = "descend" if status == "blocked" else "close"
+            if last.get("status") != status or last.get("stage") != stage:
+                break
+            site = last.get("target_mm")
+        # Older evidence has no stage. Only compare a stop near the requested
+        # contact, never a missed high hover or a lost load after a lift.
+        if site and dist(end[:2], site[:2]) <= 14 and abs(end[2] - site[2]) <= 20:
+            misses.append(dict(status=status, target_mm=site, end_mm=end, yaw=args["yaw"]))
+    return misses
+
+
+def similar_contact(misses, action):
+    """Parallel jaws repeat modulo 180 degrees. Lift happens after contact."""
+    if not misses or action["skill"] != "grasp":
+        return False
+    args = action["args"]
+    xyz = rig.locate_mm(args["u"], args["v"], args["height"])
+    return any(
+        dist(xyz[:2], m["target_mm"][:2]) <= 12
+        and abs(xyz[2] - m["target_mm"][2]) <= 10
+        and abs((args["yaw"] - m["yaw"] + 90) % 180 - 90) < 15
+        for m in misses
+    )
+
+
 def stalled_transit(request):
     """Return a stationary, missed hover target for the next decision only."""
     data = request["view"]["data"]

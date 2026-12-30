@@ -217,3 +217,32 @@ long, bounded silhouette by separating luminance and chroma from the
 background. The camera projection supplies a span estimate. A recovered
 region is marked wider than the jaw. The ordinary centre pickup remains
 disabled, and any edge contact needs its own evidence.
+
+### Planning from failed motion
+
+The planner can compare a new approach against a recent physical miss using
+the requested tool pose, observed endpoint, gripper opening and wrist angle.
+Region labels can change between images. The comparison uses geometry over
+the two most recent observations and discounts equivalent jaw orientations.
+It never equates a completed wrist move with a completed task.
+
+The first proposal accepts continuous parameters. After invalid arguments,
+the model must choose an unmodified current tool on retry. If a mixed turn
+and translation was rejected, the named component can still be compiled
+independently and offered in the comparison. A failed retry cannot dispatch
+either component. The comparison receives the physical action it can select.
+
+In simulated absolute pose control, a free translation preserves attitude,
+with an 18 mm bound per control step. An explicit camera recovery option
+keeps gaps unknown during occlusion. After a hold, only a high, open hand
+may retrace its last observed movement. At contact or with a possible load
+the drive targets remain unchanged. Two consistent visible samples are
+required before resuming. A retreat interrupts the original skill and
+requests a fresh plan. Failure to recover within seven controls stops the
+session. Both the controller and adapter check these commands.
+
+The design draws on the [RPent primitive interface](https://rpent.readthedocs.io/en/stable/rst_source/guides/configure_primitives.html),
+[OpenRUA execution feedback](../../docs/OPENRUA_AUDIT.md) and
+[uni-robot-agent sensor checks](../../docs/UNI_AUDIT.md). It implements
+local feedback and validation rules in RUA. It does not execute downloaded
+task recipes or a second agent.

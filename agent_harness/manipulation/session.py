@@ -19,7 +19,7 @@ from agent_harness.manipulation.semantic import Semantic
 
 from .empty_view import EmptyViewHold
 from .model_transport import LocalModel
-from .visibility import VisibilityProbe
+from .visibility import CameraRecovery, VisibilityProbe
 
 
 class _StreamClosed(episode.End):
@@ -75,6 +75,7 @@ class Session:
         turns=None,
         ramped_lift=False,
         allow_visibility_probe=False,
+        allow_camera_recovery=False,
     ):
         self.instruction = instruction
         self.remaining = horizon
@@ -93,6 +94,7 @@ class Session:
         self.observer = None
         self.focus = focus.TransferFocus(instruction)
         self.probe = VisibilityProbe() if allow_visibility_probe else None
+        self.camera = CameraRecovery() if allow_camera_recovery else None
         self.arm = Arm(ramped_lift=ramped_lift)
         self.excluded = ExcludedContact()
         self.motion = None
@@ -206,7 +208,10 @@ class Session:
         if self.closed:
             return None
         try:
-            return self._step(s)
+            command = self._step(s)
+            if self.camera is not None and command is not None and self.motion is not None:
+                self.camera.remember(s, command)
+            return command
         except Exception as error:
             self.failed = True
             self.log("session_error", kind=type(error).__name__)
@@ -228,6 +233,29 @@ class Session:
             self.probe.confirm(s)
             if self.probe.steps:
                 self.log("visibility_acquired", steps=self.probe.steps, source=s["opening_source"])
+        elif self.camera is not None and (s["opening"] is None or self.camera.ticks):
+            if self.motion is None:
+                raise ValueError("no active controller during occlusion")
+            if self.remaining <= 0:
+                self.close()
+                return None
+            command = self.camera.step(s, self.arm.receipt())
+            if command is not None:
+                self.arm.visibility_tick()
+                self.remaining -= 1
+                self.log(
+                    "visibility_recovery", remaining=self.remaining, tick=self.camera.ticks,
+                    source=s["opening_source"], actual_mm=mm(s), retracing=bool(np.any(command)),
+                    osc=command.tolist(),
+                )
+                return command
+            self.log("visibility_restored", ticks=self.camera.ticks, retreated=self.camera.retreated)
+            if self.camera.retreated:
+                self.motion.close()
+                self.motion = None
+                self.arm.interrupt_for_visibility(s)
+                self.log("motion", receipt=self.arm.receipt(), low_xyz_mm=self.low)
+            self.camera.clear()
         elif self.probe is not None and s["opening"] is None:
             raise ValueError("opening lost after initialization")
         if self.motion is not None:

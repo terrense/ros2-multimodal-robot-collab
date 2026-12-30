@@ -1,6 +1,7 @@
 """Optional simulated OSC startup for a missing two-finger observation."""
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from . import rig
 
@@ -100,3 +101,82 @@ class VisibilityProbe:
             if sensors.get("opening_source") != "two_view_rgb_estimate":
                 raise ValueError("missing two-finger evidence")
         self.finished = True
+
+
+class CameraRecovery:
+    """A short observation gap may interrupt a skill, never invent a measurement."""
+
+    LIMIT = 7
+
+    def __init__(self):
+        self.anchor = None
+        self.ticks = 0
+        self.confirming = None
+        self.retreated = False
+
+    @staticmethod
+    def _pose(s):
+        p = np.asarray(s["pos"], dtype=float)
+        q = np.asarray(s["quat"], dtype=float)
+        if (
+            p.shape != (3,) or q.shape != (4,)
+            or not np.isfinite(p).all() or not np.isfinite(q).all()
+            or abs(float(np.linalg.norm(q)) - 1) > 0.001
+        ):
+            raise ValueError("invalid camera recovery pose")
+        return p.copy(), Rotation.from_quat(q)
+
+    def _visible(self, s):
+        gap = s["opening"]
+        if s.get("opening_source") != "two_view_rgb_estimate" or not 0 <= gap <= 0.096:
+            raise ValueError("invalid visible gap")
+        return gap
+
+    def remember(self, s, cmd):
+        if not self.ticks and s.get("opening") is not None:
+            pos, rot = self._pose(s)
+            self.anchor = pos, rot, self._visible(s), int(cmd[-1])
+
+    def step(self, s, receipt):
+        """Return a neutral or retracing control, or None to resume a fresh frame."""
+        if self.anchor is None:
+            raise ValueError("missing confirmed camera pose")
+        p, r = self._pose(s)
+        cmd = np.zeros(7)
+        if s["opening"] is not None:
+            gap = self._visible(s)
+            if self.confirming is not None and abs(gap - self.confirming) <= 0.003:
+                return None
+            self.confirming = gap
+        else:
+            if s.get("opening_source") != "occluded":
+                raise ValueError("unknown aperture source")
+            self.confirming = None
+            start, initial, gap, drive = self.anchor
+            # With a possible load or near the table, only preserve setpoints.
+            # Retrace at most the last observed high, open-handed free motion.
+            if (
+                self.ticks >= 1 and gap >= 0.070 and drive <= 0
+                and receipt.get("skill") in {"grasp", "move"}
+                and receipt.get("stage") in {"transit", "move", "raise"}
+                and min(start[2], p[2]) >= 0.18
+            ):
+                dp = start - p
+                dr = (initial * r.inv()).as_rotvec()
+                d, a = float(np.linalg.norm(dp)), float(np.linalg.norm(dr))
+                if d > 0.030 or a > 0.15:
+                    raise ValueError("excessive displacement while occluded")
+                for point in (start, p):
+                    VisibilityProbe._point(point)
+                if d > 0.001 or a > 0.008:
+                    fraction = min(1.0, 0.010 / max(d, 1e-8), 0.055 / max(a, 1e-8))
+                    cmd[:3] = dp * fraction / 0.05
+                    cmd[3:6] = dr * fraction / 0.3
+                    self.retreated = True
+        if self.ticks >= self.LIMIT:
+            raise ValueError("visual recovery exhausted")
+        self.ticks += 1
+        return cmd
+
+    def clear(self):
+        self.__init__()
