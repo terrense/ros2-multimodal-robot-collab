@@ -125,9 +125,12 @@ class LocalModel:
 
         prompt, text, schema = grounding.language_request(instruction)
         prompt = (
-            'Classify the first physical action in the instruction. Choose "lift" for a pick, '
-            'carry or transfer, "pull" for pulling or opening an attached part, "push" for '
-            'pushing or closing, "rotate" for turning or twisting, "other" if unclear. '
+            'Choose how the hand should first interact with the subject. '
+            'Use "lift" to pick up, carry, put or place a loose item at a destination. '
+            'Use "pull" to open, "push" to close or slide, "rotate" for twisting, '
+            '"other" if unclear. Examples of operation labels only. '
+            'Open a panel -> pull. Shut a panel -> push. Close a compartment -> push. '
+            'Turn a knob -> rotate. Put a loose item in a container -> lift. '
         ) + prompt
         schema["properties"] = {
             "operation": {"type": "string", "enum": ["lift", "pull", "push", "rotate", "other"]},

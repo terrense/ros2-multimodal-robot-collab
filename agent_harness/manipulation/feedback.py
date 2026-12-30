@@ -281,7 +281,16 @@ def displaced_subject(request):
     ):
         return False
     hand, target = d["xyz_mm"], receipt["target_mm"]
-    if hand[2] >= 180 or dist(hand[:2], target[:2]) > 10 or hand[2] - target[2] < 10:
+    if hand[2] >= 180:
+        return False
+    if (
+        hand[2] < 90 and not d.get("depth_available")
+        and not any(r.get("grasp_hypotheses") for r in d["regions"])
+    ):
+        # A low, open hand has just stalled and obscures the work area. Even
+        # if a collision deflected it sideways, do not sweep the surface.
+        return True
+    if dist(hand[:2], target[:2]) > 10 or hand[2] - target[2] < 10:
         return False
     roles = d.get("matches", {})
     subject, receiver = (roles.get(k, {}) for k in ("subject", "destination"))

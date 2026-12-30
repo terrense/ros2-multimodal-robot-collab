@@ -112,3 +112,20 @@ def test_failed_descent_with_a_distant_ambiguous_replacement_needs_inspection():
     del d["execution"]["track_start_tick"]
     d["regions"][0]["stereo_confidence"] = 75
     assert not feedback.displaced_subject(req)
+
+
+def test_open_hand_stalled_near_support_and_lost_all_visual_contacts():
+    req = scene()
+    d = req["view"]["data"]
+    args = d["regions"][0]["grasp_hypotheses"][0]
+    req["history"] = [dict(action=dict(skill="grasp", args=args), before=dict(xyz_mm=[0, 0, 216]))]
+    d.update(xyz_mm=[19, 30, 32], regions=[], identity=dict(status="uncertain"), matches={})
+    d["execution"] = dict(skill="grasp", stage="descend", status="blocked", grip_changed=False,
+                          target_mm=[0, 0, 26], actual_mm=d["xyz_mm"], opening_mm=79)
+    assert set(policy._anchors(req)[0]) == {"move_z+", "wait"}
+    for change in ({"opening_mm": 55}, {"carried": True}, {"identity": {"status": "supported"}},
+                   {"depth_available": True}):
+        altered = dict(req, view=dict(req["view"], data=dict(d, **change)))
+        assert not feedback.displaced_subject(altered)
+    d["execution"]["stage"] = "lift"
+    assert not feedback.displaced_subject(req)
