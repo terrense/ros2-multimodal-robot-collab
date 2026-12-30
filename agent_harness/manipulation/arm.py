@@ -111,7 +111,7 @@ class Arm:
         # Only arm the guard for a free move when closure was commanded and
         # the *starting* aperture is consistent with retaining something.
         gap = self._report["opening_mm"]
-        loaded_move = stage == "move" and self.grip > 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        loaded_move = stage == "move" and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
         placing = self._report["skill"] == "release" or loaded_move
         if loaded_move:
             self._report["guarded_move"] = True
@@ -130,6 +130,17 @@ class Arm:
         # bounded extension only while fresh samples show actual progress.
         cap = limit
         for n in range(2 * limit + 1):
+            if follow is None and stage == "transit" and self._track is not None:
+                # Once the selected patch has a reliable velocity, stop
+                # chasing the original waypoint. Keep the same clearance.
+                tick = self._report["steps"]
+                estimate = self._track.motion(tick)
+                if estimate is not None:
+                    follow = tick, *estimate
+                    self._report["track_start_tick"] = tick
+                    self._report["track_samples"] = len(self._track.samples)
+                    self._report["velocity_um_per_tick"] = _millimetres(estimate[1])
+                    best, stale, stable = np.inf, 0, 0
             if follow is not None:
                 # A short lead covers the final settling samples and initial
                 # finger travel. Stop extrapolating through long occlusions.
@@ -137,11 +148,22 @@ class Arm:
                 current = self._track.motion(tick)
                 if current is not None:
                     follow = tick, *current
+                self._follow = follow
                 stamp, center, velocity = follow
                 predicted = center + (tick - stamp + 3) * velocity
                 correction = predicted - self._track.samples[0][1:]
-                if tick - stamp > 18 or np.linalg.norm(correction) > 95:
-                    self._report["track_expired"] = True
+                age = tick - stamp
+                shift = float(np.linalg.norm(correction))
+                if age > 18 or shift > 95:
+                    # Keep correction_mm as the last accepted offset. The
+                    # rejected request can hit either guard, or both.
+                    self._report.update(
+                        track_expired=True,
+                        track_age_ticks=age,
+                        rejected_shift_um=round(1000 * shift),
+                        track_stale=age > 18,
+                        track_shift_exceeded=shift > 95,
+                    )
                     raise _Stop("blocked")
                 goal[:2] = predicted / 1000
                 self._check_bounds(goal)
@@ -360,11 +382,15 @@ class Arm:
         s = yield from self.target(
             s, hover, limit=transit_limit, stage="transit", reserve=reserve, grip=transit_grip
         )
-        follow = None
+        follow = self._follow
         if grasp:
             tick = self._report["steps"]
             measured = self._track.motion(tick) if self._track is not None else None
-            if measured is not None:
+            if follow is not None:
+                # Transit already settled against the moving pose. Preserve
+                # the same observation age through a brief occlusion.
+                goal[:2] = hover[:2]
+            elif measured is not None:
                 center, velocity = measured
                 self._report["track_samples"] = len(self._track.samples)
                 self._report["velocity_um_per_tick"] = _millimetres(velocity)
@@ -417,6 +443,7 @@ class Arm:
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
         self._track = None
+        self._follow = None
         self._report = dict(
             skill=action["skill"],
             status="running",

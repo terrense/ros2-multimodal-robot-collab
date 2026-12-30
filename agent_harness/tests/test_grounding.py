@@ -47,6 +47,30 @@ def test_free_mentions_require_visible_text():
         g.queries(text, '{"subject":"cog","destination":"shelf","pose":1}')
 
 
+def test_coincident_roles_need_support_only_when_depth_is_available():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    region = data["regions"][0]
+    data["language"] = {"subject": "gear", "destination": "shelf"}
+    data["matches"] = {
+        role: dict(status="candidate", best_id=region["id"]) for role in data["language"]
+    }
+    assert "grasp_7" in g.actions(request)
+    data["depth_available"] = True
+    rejected = {}
+    assert "grasp_7" not in g.actions(request, rejected=rejected)
+    assert rejected["grasp_7"] == "destination_conflict"
+    region["stereo_confidence"] = 45
+    assert "grasp_7" in g.actions(request)
+    region["stereo_confidence"] = 0
+    contact = region["grasp_hypotheses"][0]
+    data["regions"].append(dict(region, id=3, depth_contact=contact, grasp_hypotheses=[contact]))
+    assert "grasp_7" in g.actions(request)
+    assert "angle1_7" not in g.actions(request)
+    data["language"]["destination"] = "gear"
+    assert "angle1_7" in g.actions(request)
+
+
 def test_distinct_receiving_region_does_not_become_the_only_pick():
     request = reason.public([], frame(), True)
     data = request["view"]["data"]
@@ -151,6 +175,41 @@ def test_blocked_depth_does_not_redirect_unresolved_pick_to_an_unrelated_outline
     d["matches"]["subject"] = dict(status="uncertain")
     d["depth_available"] = False
     assert "angle1_7" in g.actions(req)
+
+
+def test_two_empty_probes_do_not_require_a_viable_pick_to_break_a_loop():
+    req = reason.public([], frame(), True)
+    d = req["view"]["data"]
+    d.update(depth_available=True, execution=dict(skill="move", status="reached"))
+    d["regions"][0]["grasp_hypotheses"] = []
+    move = g.actions(req)["move_x+"]
+    req["history"] = [
+        dict(before=dict(opening_mm=78, xyz_mm=[x, 0, 223]), action=move) for x in (-120, -60)
+    ]
+    menu = g.actions(req)
+    assert "move_x+" not in menu and "move_y+" in menu
+    assert menu["wait_for_view"]["args"]["steps"] == 20
+    d["remaining"] = 19
+    assert "wait_for_view" not in g.actions(req)
+
+
+def test_initial_silhouette_cannot_trigger_immediate_release():
+    first = frame()
+    first["data"].update(opening_mm=38, carried=True, hand_pixels=370)
+    req = reason.public([], first, True)
+    assert {a["skill"] for a in g.actions(req).values()} == {"wait", "move"}
+    req["view"]["data"]["execution"] = dict(skill="wait", status="reached")
+    assert "release_7" in g.actions(req)
+
+
+def test_edge_choice_checks_both_fingers_if_an_alternative_exists(monkeypatch):
+    req = reason.public([], frame(), True)
+    req["view"]["data"]["regions"][0]["grasp_mode"] = "edge"
+    monkeypatch.setattr(g.feedback.rig, "locate_mm", lambda *_: [0, 365, 32])
+    rejected = {}
+    menu = g.actions(req, rejected=rejected)
+    assert rejected["rim_7"] == "finger_margin"
+    assert "rim_alt1_7" in menu
 
 
 def test_disjoint_proposals_and_model_final_say():

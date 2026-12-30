@@ -178,6 +178,18 @@ class Semantic:
             margin_milli=margin,
         )
 
+    def lookalikes(self, regions, exemplar):
+        """Compare only crops in the just-ranked observation."""
+        if self._embeddings is None or len(self._embeddings) != len(regions):
+            return set()
+        index = next(i for i, r in enumerate(regions) if r["id"] == exemplar)
+        similarities = self._embeddings @ self._embeddings[index]
+        width = regions[index]["width_mm"]
+        return {
+            r["id"] for r, score in zip(regions, similarities, strict=True)
+            if score >= 0.94 and 0.8 * width <= r["width_mm"] <= 1.25 * width
+        }
+
     def verify(self, before, after, region, phrase=""):
         """Test whether the observed load resembles the selected pre-pick crop.
 

@@ -144,6 +144,10 @@ class Session:
             self.thread = threading.Thread(target=context.run, args=(self._run,), daemon=True)
             self.thread.start()
         data = self._sense(s)
+        if not self.seq and data["carried"] and 5 < data["opening_mm"] < 70:
+            # A startup silhouette can be background. A view change must
+            # not implicitly send the default opening command.
+            self.arm.grip = 0
         self.backend.frames.put(data)
         action = self.backend.out.get(timeout=650)
         if isinstance(action, Exception):

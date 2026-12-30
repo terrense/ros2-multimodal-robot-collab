@@ -55,21 +55,33 @@ class Observer:
         self.previous = []
         self.reference = None
         self.identity = None
+        self.receiver = self.offset = None
+        self.landmark = None
 
     def remember(self, sensors, data, action):
         if action["skill"] == "grasp":
             self.reference = None
             self.identity = None
+            self.receiver = self.offset = None
             a = action["args"]
             for region in data["regions"]:
                 if a in region.get("grasp_hypotheses", []):
                     self.reference = (sensors, region)
+                    destination = data.get("matches", {}).get("destination", {})
+                    if destination.get("spatial") and region.get("grasp_mode") == "edge":
+                        from . import rig
+
+                        self.receiver = next(
+                            (r for r in data["regions"] if r["id"] == destination["best_id"]), None
+                        )
+                        xyz = rig.locate_mm(a["u"], a["v"], a["height"])
+                        self.offset = [xyz[j] - region["xyz_mm"][j] for j in (0, 1)]
                     break
         # Sending an open or transport request is not evidence of release.
         # Preserve appearance until an actual aperture reading refutes a load.
 
     def enrich(self, sensors, data):
-        from . import geometry3d
+        from . import geometry3d, spatial
 
         geometry3d.augment(sensors, data["regions"])
         if self.engine is None:
@@ -81,12 +93,32 @@ class Observer:
         for role, phrase in self.phrases.items():
             if phrase and data["regions"]:
                 data["matches"][role] = self.engine.rank(sensors, data["regions"], phrase)
+        if self.reference is None or not 5 < data["opening_mm"] < 70:
+            spatial.resolve(self.engine, sensors, data)
+        destination = data["matches"].get("destination", {})
+        if destination.get("spatial"):
+            surface = next(r for r in data["regions"] if r["id"] == destination["best_id"])
+            self.landmark = {k: surface[k] for k in ("width_mm", "xyz_mm", "surface")}
+        elif self.landmark is not None and destination.get("status") == "uncertain":
+            # A retry can erase the subject relation. Keep the destination
+            # only if the *current* image independently recovers its surface.
+            surface = spatial.current_surface(data, self.landmark)
+            if surface is not None:
+                data["matches"]["destination"] = dict(
+                    destination, best_id=surface["id"], status="candidate", spatial=True
+                )
+            else:
+                self.landmark = None
+        else:
+            self.landmark = None
         if self.reference is not None:
             before, region = self.reference
             if 5 < data["opening_mm"] < 70:
                 self.identity = self.engine.verify(
                     before, sensors, region, self.phrases.get("subject", "")
                 )
+                if self.receiver and self.identity.get("status") == "supported":
+                    spatial.reassociate(data, self.receiver, self.offset)
             elif feedback.narrow_stop(data) and (
                 data.get("carried") or (self.identity or {}).get("status") == "supported"
             ):
@@ -102,6 +134,13 @@ class Observer:
                 self.reference = None
         if self.identity is not None:
             data["identity"] = self.identity
+
+
+def _supported_contacts(regions):
+    return [
+        p for r in regions for p in r.get("grasp_hypotheses", [])
+        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
+    ]
 
 
 def _destination_contacts(data):
@@ -127,6 +166,15 @@ def _destination_contacts(data):
     if subject.get("status") == "uncertain" and data.get("depth_available"):
         return [p for p in contacts if p != receiver.get("depth_contact")]
     target = by_id.get(subject.get("best_id"))
+    if (
+        subject.get("status") == "candidate" and target is receiver
+        and data.get("depth_available") and not receiver.get("depth_contact")
+        and receiver.get("stereo_confidence", 0) < 45
+    ):
+        # Competing phrases on one silhouette provide no independent
+        # evidence of a pinch. Keep any shared, supported contact eligible.
+        supported = _supported_contacts(data["regions"])
+        return [p for p in contacts if p not in supported]
     if subject.get("status") != "candidate" or target is None or target is receiver:
         return []
     return [
@@ -153,10 +201,7 @@ def _unverified_substitutes(data):
     regions = data["regions"]
     if not any(r.get("finger_obstacle") and r.get("depth_contact") for r in regions):
         return []
-    supported = [
-        p for r in regions for p in r.get("grasp_hypotheses", [])
-        if p == r.get("depth_contact") or r.get("stereo_confidence", 0) >= 45
-    ]
+    supported = _supported_contacts(regions)
     return [
         p for r in regions for p in r.get("grasp_hypotheses", [])
         if p not in supported
@@ -169,6 +214,12 @@ def actions(request, *, rejected=None):
     memory = request.get("memory")
     destination = _destination_contacts(data) if memory is not None else []
     unverified = _unverified_substitutes(data) if memory is not None else []
+    spatial_pick = data.get("matches", {}).get("subject", {})
+    initial_conflict = (
+        memory is not None and not request.get("history") and not data.get("execution")
+        and data.get("carried") and not data.get("identity")
+        and 5 < data["opening_mm"] < 70
+    )
     if memory is not None:
         footprint = feedback.footprint(request)
         if footprint is not None:
@@ -180,6 +231,8 @@ def actions(request, *, rejected=None):
             label = prefix if i == 0 else f"{prefix}_alt{i}" if prefix == "rim" else f"angle{i}"
             result[label + "_" + key] = dict(skill="grasp", args=p)
         goal = r.get("surface") or dict(u=r["u"], v=r["v"], height=r["z_hint_mm"], clearance=95)
+        if memory is not None and r.get("centered_release"):
+            goal = r["centered_release"]
         result["release_" + key] = dict(skill="release", args=goal)
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
@@ -205,6 +258,8 @@ def actions(request, *, rejected=None):
             why = None
             if inspect and action["skill"] != "wait":
                 why = "inspect_retention"
+            elif initial_conflict and action["skill"] in {"open", "close", "release"}:
+                why = "initial_load_unverified"
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
@@ -224,6 +279,29 @@ def actions(request, *, rejected=None):
                     rejected[name] = why
                 continue
         allowed[name] = action
+    if memory is not None:
+        for region in data["regions"]:
+            if region.get("grasp_mode") != "edge":
+                continue
+            margins = {
+                key: feedback.finger_margin(a["args"])
+                for key, a in allowed.items()
+                if a["skill"] == "grasp" and key.endswith("_" + str(region["id"]))
+            }
+            if any(margin >= 0 for margin in margins.values()):
+                for key, margin in margins.items():
+                    if margin < 0:
+                        del allowed[key]
+                        if rejected is not None:
+                            rejected[key] = "finger_margin"
+    if memory is not None and spatial_pick.get("spatial"):
+        target = "_" + str(spatial_pick["best_id"])
+        if any(k.endswith(target) and a["skill"] == "grasp" for k, a in allowed.items()):
+            for key, a in list(allowed.items()):
+                if a["skill"] == "grasp" and not key.endswith(target):
+                    del allowed[key]
+                    if rejected is not None:
+                        rejected[key] = "spatial_conflict"
     # A matching lifted appearance plus a mid-gap is enough to guard against
     # dropping, even if a concurrent silhouette test is inconclusive. Avoid
     # upgrading uncertain identity or awarding a successful hold.
@@ -251,7 +329,10 @@ def actions(request, *, rejected=None):
     open_probe = (
         recent_moves
         and data["opening_mm"] >= 70
-        and any(a["skill"] == "grasp" for a in allowed.values())
+        and (
+            any(a["skill"] == "grasp" for a in allowed.values())
+            or (data.get("depth_available") and data.get("regions"))
+        )
         and all(h["before"]["opening_mm"] >= 70 for h in history[-2:])
     )
     fragile = (
@@ -270,6 +351,11 @@ def actions(request, *, rejected=None):
         and len(allowed) >= 3
     ):
         visited = [h["before"]["xyz_mm"] for h in history[-2:] if "xyz_mm" in h["before"]]
+        if open_probe and not any(a["skill"] == "grasp" for a in allowed.values()):
+            # New public frames can arrive while the hand remains still.
+            # Keep a short inspection available alongside a longer dwell.
+            if data["remaining"] >= 20:
+                allowed["wait_for_view"] = dict(skill="wait", args=dict(steps=20))
         for key, act in list(allowed.items()):
             if act["skill"] != "move" or len(allowed) < 3:
                 continue
@@ -346,6 +432,14 @@ def prepare(stage, request):
                 context["previous_frame_subject_match"] = previous
         context["visible_phrases"] = data.get("language", {})
         context["CLIP_region_ranking"] = evidence
+        if data.get("relation"):
+            context["spatial_match"] = dict(
+                relation=data["relation"],
+                subject=data["matches"]["subject"]["best_id"],
+                destination=data["matches"]["destination"]["best_id"],
+            )
+        if data.get("aligned_destination"):
+            context["observed_placement_candidate"] = "release_" + str(data["aligned_destination"])
         tip = visual_option(request, choices)
         if tip:
             context["visual_candidate"] = tip
