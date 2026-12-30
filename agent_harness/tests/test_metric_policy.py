@@ -67,8 +67,12 @@ def blocked_request():
     return req
 
 
-def test_stalled_transit_needs_new_approach_not_another_grasp_angle():
+@pytest.mark.parametrize("overlap", [False, True])
+def test_stalled_transit_needs_new_approach_not_another_grasp_angle(overlap):
     req = blocked_request()
+    req["view"]["data"].update(carried=overlap, opening_mm=89, hand_pixels=300)
+    if overlap:
+        req["view"]["data"]["identity"] = {"status": "uncertain"}
     rejected = {}
     options = grounding.actions(req, rejected=rejected)
     assert rejected["grasp_7"] == rejected["angle1_7"] == "stationary_transit"
@@ -78,6 +82,14 @@ def test_stalled_transit_needs_new_approach_not_another_grasp_angle():
     assert mp.context(req, anchors)["stalled_hover_xy_mm"] == [0, 0]
     _, move = mp.compile_tool(req, anchors, answer(tool="translate", dx=30, dy=0, dz=0, dyaw=0))
     assert move["skill"] == "move"
+
+
+def test_midgap_remains_guarded_separately_from_a_stalled_open_approach():
+    req = blocked_request()
+    req["view"]["data"].update(carried=True, opening_mm=38, hand_pixels=300)
+    rejected = {}
+    grounding.actions(req, rejected=rejected)
+    assert rejected["grasp_7"] == "possible_load"
 
 
 def test_metric_offset_cannot_reenter_recent_stalled_hover():

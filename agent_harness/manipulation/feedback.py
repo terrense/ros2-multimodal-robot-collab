@@ -14,7 +14,10 @@ def stalled_transit(request):
         not history or last.get("skill") != "grasp"
         or last.get("stage") != "transit" or last.get("status") != "blocked"
         or last.get("grip_changed") or last.get("track_start_tick") is not None
-        or data.get("carried") or data["opening_mm"] < 70
+        # A hand silhouette may overlap the fingers even at full aperture.
+        # It cannot cancel this veto on a repeated reach. Keep the separate
+        # load guards in charge of any change to the gripper setpoint.
+        or data["opening_mm"] < 70
     ):
         return None
     start = history[-1].get("before", {}).get("xyz_mm")
