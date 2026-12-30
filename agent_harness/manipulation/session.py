@@ -18,6 +18,7 @@ from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
 from .model_transport import LocalModel
+from .visibility import VisibilityProbe
 
 
 class _StreamClosed(episode.End):
@@ -72,6 +73,7 @@ class Session:
         directory=None,
         turns=None,
         ramped_lift=False,
+        allow_visibility_probe=False,
     ):
         self.instruction = instruction
         self.remaining = horizon
@@ -88,6 +90,7 @@ class Session:
         self.backend = Stream(self.turns, self.model)
         self.observer = None
         self.focus = focus.TransferFocus(instruction)
+        self.probe = VisibilityProbe() if allow_visibility_probe else None
         self.arm = Arm(ramped_lift=ramped_lift)
         self.excluded = ExcludedContact()
         self.motion = None
@@ -208,6 +211,23 @@ class Session:
             raise
 
     def _step(self, s):
+        if self.probe is not None and not self.probe.finished:
+            if self.remaining <= 0:
+                self.close()
+                return None
+            if s["opening"] is None:
+                command = self.probe.step(s)
+                self.remaining -= 1
+                self.log(
+                    "visibility_probe", tick=self.probe.steps, remaining=self.remaining,
+                    actual_mm=mm(s), delta_y_mm=round(50 * float(command[1]), 2),
+                )
+                return command
+            self.probe.confirm(s)
+            if self.probe.steps:
+                self.log("visibility_acquired", steps=self.probe.steps, source=s["opening_source"])
+        elif self.probe is not None and s["opening"] is None:
+            raise ValueError("opening lost after initialization")
         if self.motion is not None:
             self.excluded.advance(s)
             here = mm(s)

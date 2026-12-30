@@ -178,3 +178,21 @@ fresh references. If the reply is invalid the previous query survives.
 A failed opening, a gap loss or a terminal observation cannot initiate
 a subject change. This covers sequential transfers and does not implement
 a general task-completion detector.
+
+## Optional visibility probe for simulation
+
+A calibrated simulator adapter can opt into `allow_visibility_probe=True`
+when both fingers are out of the initial field of view. A missing aperture
+is explicitly represented by `opening=None` and `opening_source="unobserved"`.
+The adapter supplies an observation pose in the working frame. The session
+can only move laterally toward the centre at a height of at least 180 mm.
+Orientation and jaw commands stay at zero. The adapter must preserve the
+prior drive targets. The maximum step is 25 mm and the total travel limit
+is 240 mm over at most 20 ticks, all charged against the normal horizon.
+
+A stalled or drifting motion, an invalid target or continued absence at
+the observation pose ends the attempt. The planner receives no invented
+gap and cannot dispatch a blind grasp. The first two-view estimate starts
+normal control. A subsequent visibility loss cannot restart this probe.
+This bounded simulated motion provides no claim of obstacle clearance or
+force sensing.
