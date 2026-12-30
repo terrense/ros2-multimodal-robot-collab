@@ -141,6 +141,12 @@ class ContactTrack:
     def start(cls, sensors, args):
         if sensors.get("depth_m") is None:
             return None
+        # A pinch changes what happens *after* closure, not which measured
+        # patch to follow. Keep the geometry and any other fields exact.
+        if "lift" in args:
+            if type(args["lift"]) is not int or args["lift"] != 0:
+                return None
+            args = {k: v for k, v in args.items() if k != "lift"}
         matches = [r for _, r in _caps(sensors) if r["depth_contact"] == args]
         return cls(matches[0]) if len(matches) == 1 else None
 

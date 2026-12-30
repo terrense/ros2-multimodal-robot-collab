@@ -38,6 +38,25 @@ def active():
     return contact
 
 
+def test_pinch_tracks_the_same_measured_patch_as_a_pick():
+    s = reading(0)
+    point = next(depth._caps(s))[1]["depth_contact"]
+    pinch = dict(point, lift=0)
+    start_track = tracking.MovingContactTrack.start
+    pick_track, pinch_track = start_track(s, point), start_track(s, pinch)
+    assert pinch == dict(point, lift=0)
+    for tick in range(3, 24, 3):
+        frame = reading(tick)
+        for track in (pick_track, pinch_track):
+            track.observe(tick, frame)
+    assert pinch_track.samples == pick_track.samples
+    np.testing.assert_allclose(pinch_track.measured_motion(21)[2], [0, 1], atol=0.1)
+    assert pinch_track.descent_reference(21) is not None
+    for change in (dict(u=point["u"] + 1), dict(height=point["height"] + 1),
+                   dict(lift=False), dict(lift=1), dict(extra=0)):
+        assert start_track(s, dict(pinch, **change)) is None
+
+
 def test_partial_needs_live_motion_and_cannot_initiate_a_pick():
     s = reading(0)
     point = next(depth._caps(s))[1]["depth_contact"]
