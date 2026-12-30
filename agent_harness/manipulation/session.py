@@ -14,6 +14,7 @@ import numpy as np
 from agent_harness.agent.budgets import TURNS
 from agent_harness.manipulation import episode, grounding, rgb
 from agent_harness.manipulation.arm import Arm
+from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
 from .model_transport import LocalModel
@@ -85,6 +86,7 @@ class Session:
         self.backend = Stream(self.turns, self.model)
         self.observer = None
         self.arm = Arm(ramped_lift=ramped_lift)
+        self.excluded = ExcludedContact()
         self.motion = None
         self.low = None
         self.seq = 0
@@ -128,6 +130,7 @@ class Session:
                 stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
             )
         self.observer.enrich(s, data)
+        excluded = self.excluded.mark(s, data)
         avoided = grounding._destination_contacts(data)
         self.log(
             "observe",
@@ -137,6 +140,7 @@ class Session:
             obstructed_regions=sum(bool(r.get("finger_obstacle")) for r in data["regions"]),
             graspable_regions=sum(bool(r.get("grasp_hypotheses")) for r in data["regions"]),
             destination_conflicts=len(avoided),
+            label_excluded=excluded,
             opening_mm=data["opening_mm"],
             matches={
                 k: (v["status"], v.get("best_id")) for k, v in data.get("matches", {}).items()
@@ -187,6 +191,7 @@ class Session:
 
     def _step(self, s):
         if self.motion is not None:
+            self.excluded.advance(s)
             here = mm(s)
             if here[2] < self.low[2]:
                 self.low = here

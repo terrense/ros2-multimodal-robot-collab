@@ -61,6 +61,8 @@ If the extracted subject ends in a single digit and occurs literally in the inst
 
 This reader compares a single upright dark glyph on a bright panel with synthetic OpenCV fonts. It can confuse letter shapes or read a neighbouring label. It cannot infer a hidden number or match a parcel across views. An aborted approach does not establish that the next choice will be correct.
 
+When a label conflict coincides with a unique registered depth patch within 15 mm of the current contact, RUA can withhold that patch's grasps for up to 36 control ticks. Every three ticks a new sample must satisfy the existing width, top height, yaw and centre-motion checks. Every decision needs a unique current depth association. Missing measurements, ambiguity, reduced aperture and expiry clear the exclusion. The check follows a measured patch across pixel changes. It does not blacklist a position, suppress other objects or assert the rejected object's identity. The policy log records whether it applied the exclusion.
+
 ## Closure and residual loads
 
 Before proposing a grasp the public menu checks that the whole lateral acceptance disk fits inside the workspace. This reduces sensitivity to small edge errors. It does not assert collision clearance.

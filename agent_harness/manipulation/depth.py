@@ -156,27 +156,29 @@ class ContactTrack:
     def observe(self, tick, sensors):
         if self.lost or tick % 3:
             return
-        t, x, y = self.samples[-1]
+        t = self.samples[-1][0]
         if tick <= t or tick - t > 12 or sensors.get("depth_m") is None:
             self.lost = True
             return
-        near = []
-        for _, r in _caps(sensors):
-            px, py = r["xyz_mm"][:2]
-            if (
-                abs(r["depth_width_mm"] - self.width) <= 5
-                and abs(r["depth_top_mm"] - self.top) <= 4
-                and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
-                and np.hypot(px - x, py - y) <= 4 + 2 * (tick - t)
-            ):
-                near.append((px, py, r.get("finger_obstacle", False)))
+        near = self.nearby(tick, sensors)
         if len(near) > 1:
             self.lost = True
             self.ambiguous = True
         elif near:
-            px, py, blocked = near[0]
+            px, py = near[0]["xyz_mm"][:2]
+            blocked = near[0].get("finger_obstacle", False)
             self.samples.append((tick, px, py))
             self.obstructed = self.obstructed + 1 if blocked else 0
+
+    def nearby(self, tick, sensors):
+        t, x, y = self.samples[-1]
+        return [
+            r for _, r in _caps(sensors)
+            if abs(r["depth_width_mm"] - self.width) <= 5
+            and abs(r["depth_top_mm"] - self.top) <= 4
+            and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
+            and np.linalg.norm(np.subtract(r["xyz_mm"][:2], (x, y))) <= 4 + 2 * (tick - t)
+        ]
 
     def motion(self, tick):
         """No extrapolation from a single displacement or a stale hover view."""
@@ -220,3 +222,53 @@ class ContactTrack:
         if np.linalg.norm(center - self.samples[0][1:]) > 95:
             return None
         return center
+
+
+class ExcludedContact:
+    """Short optical continuity for one verified conflict, never a positive ID."""
+
+    def __init__(self):
+        self.track = None
+        self.tick = 0
+
+    def advance(self, s):
+        if self.track is None:
+            return
+        self.tick += 1
+        if self.tick > 36 or s.get("depth_m") is None or s["opening"] < 0.07:
+            self.track = None
+            return
+        self.track.observe(self.tick, s)
+        # A negative match cannot bridge a single missed measurement.
+        if self.track.lost or self.tick - self.track.samples[-1][0] > 2:
+            self.track = None
+
+    def mark(self, s, data):
+        receipt = data.get("execution") or {}
+        if receipt.get("label_conflict"):
+            self.track = None
+            if s.get("depth_m") is None or s["opening"] < 0.07:
+                return False
+            nearby = [
+                cap for _, cap in _caps(s)
+                if np.linalg.norm(np.subtract(cap["xyz_mm"], receipt["target_mm"])) <= 15
+            ]
+            if len(nearby) != 1:
+                return False
+            self.tick = 0
+            self.track = ContactTrack(nearby[0])
+        if self.track is None:
+            return False
+        live = self.track.nearby(self.tick, s)
+        if len(live) == 1:
+            matches = [
+                r for r in data["regions"] if r.get("depth_contact") == live[0]["depth_contact"]
+            ]
+            if len(matches) == 1:
+                # Preserve visual and placement evidence. Do not close again
+                # on the same rejected patch under a new pixel or region ID.
+                matches[0]["grasp_hypotheses"] = []
+                matches[0]["label_conflict"] = True
+                return True
+        self.track = None
+        return False

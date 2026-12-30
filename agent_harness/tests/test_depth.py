@@ -74,6 +74,41 @@ def test_follow_uses_only_selected_cap_with_consistent_recent_motion():
     assert track.motion(24) is None
 
 
+@pytest.mark.parametrize("stop", ["missing", "two", "age", "gap", "position"])
+def test_rejected_label_follows_a_measured_patch_but_cannot_cross_a_gap(monkeypatch, stop):
+    s = scene()
+    _, cap = depth.add_contacts(s, [])[0]
+    point = cap["depth_contact"]
+    original = dict(cap, id=1, grasp_hypotheses=[point])
+    data = dict(
+        execution=dict(label_conflict=True, target_mm=cap["xyz_mm"]),
+        regions=[original],
+    )
+    veto = depth.ExcludedContact()
+    assert veto.mark(s, data)
+    assert original["grasp_hypotheses"] == []
+    moved = scene(center=(0.035, -0.027))
+    for _ in range(3):
+        veto.advance(moved)
+    _, fresh = depth.add_contacts(moved, [])[0]
+    assert fresh["depth_contact"] != point
+    new = dict(fresh, id=9, grasp_hypotheses=[fresh["depth_contact"]])
+    assert veto.mark(moved, dict(regions=[new]))
+    assert new["grasp_hypotheses"] == []
+    if stop == "two":
+        monkeypatch.setattr(depth, "_caps", lambda s: [((), fresh), ((), fresh)])
+    if stop == "missing":
+        monkeypatch.setattr(depth, "_caps", lambda s: [])
+    if stop == "gap":
+        moved["opening"] = 0.03
+    if stop == "position":
+        moved = scene(center=(0.035, 0.04))
+    for _ in range(34 if stop == "age" else 3):
+        veto.advance(moved)
+    assert veto.track is None
+    assert not veto.mark(s, dict(regions=[original]))
+
+
 def test_stationary_or_ambiguous_cap_does_not_start_following(monkeypatch):
     initial = scene()
     _, cap = depth.add_contacts(initial, [])[0]

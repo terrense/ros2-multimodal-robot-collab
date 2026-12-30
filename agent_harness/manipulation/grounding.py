@@ -465,7 +465,9 @@ def prepare(stage, request, *, refined=None):
         previous=data.get("execution", {}).get("status", "none"),
         remaining=data["remaining"],
     )
-    if (data.get("execution") or {}).get("label_conflict"):
+    if (data.get("execution") or {}).get("label_conflict") or any(
+        r.get("label_conflict") for r in data["regions"]
+    ):
         context["previous"] = "different printed label at the last grasp, inspect another object"
     if request["history"]:
         context["last_action"] = request["history"][-1]["action"]
