@@ -113,6 +113,7 @@ class CameraRecovery:
         self.ticks = 0
         self.confirming = None
         self.retreated = False
+        self.unexpected_closure = False
         self._trail = []
         self._restored = False
         self._origin = None
@@ -139,14 +140,15 @@ class CameraRecovery:
             raise ValueError("invalid visible gap")
         return gap
 
-    def remember(self, s, cmd):
+    def remember(self, s, cmd, *, drive=None):
         if not self.ticks and s.get("opening") is not None:
             pos, rot = self._pose(s)
             # Only consecutive recoveries preserve a witnessed segment. Even
             # one ordinary intervening motion might have introduced a corner.
-            if self.anchor is not None or cmd[-1] > 0:
+            applied = int(cmd[-1]) if drive is None else int(drive)
+            if self.anchor is not None or applied > 0:
                 self._trail.clear()
-            self.anchor = pos, rot, self._visible(s), int(cmd[-1])
+            self.anchor = pos, rot, self._visible(s), applied
 
     @staticmethod
     def _along(offset, motion):
@@ -181,6 +183,27 @@ class CameraRecovery:
         VisibilityProbe._point(tip)
         return tip, attitude
 
+    def _open_transit(self, s, receipt):
+        if self.anchor is None:
+            return False
+        start, _, opening, drive = self.anchor
+        return (
+            opening >= 0.070 and drive <= 0
+            and receipt.get("skill") in {"grasp", "move", "press"}
+            and receipt.get("stage") in {"transit", "move", "raise"}
+            and min(start[2], s["pos"][2]) >= 0.18
+            and not receipt.get("contact_only") and not s.get("carried")
+        )
+
+    def conflict(self, s, receipt):
+        """A stationary image can repeat a bad match on the same background edge."""
+        if s.get("opening") is None or not self._open_transit(s, receipt):
+            return False
+        gap = self._visible(s)
+        return gap < 0.070 and (
+            self.unexpected_closure or self.anchor[2] - gap >= 0.015
+        )
+
     def step(self, s, receipt):
         """Return a neutral or retracing control, or None to resume a fresh frame."""
         if self.anchor is None:
@@ -192,13 +215,8 @@ class CameraRecovery:
             prev, rot = self._last
             self._measured += (np.linalg.norm(p - prev), (r * rot.inv()).magnitude())
         self._last = p, r
-        start, initial, opening, drive = self.anchor
-        free = (
-            opening >= 0.070 and drive <= 0
-            and receipt.get("skill") in {"grasp", "move"}
-            and receipt.get("stage") in {"transit", "move", "raise"}
-            and min(start[2], p[2]) >= 0.18
-        )
+        start, initial, _, _ = self.anchor
+        free = self._open_transit(s, receipt)
         # Drop older waypoints after any off-axis excursion during this
         # retrace. Maintaining the ordinary last-pose hold is still possible.
         path = self._origin - start
@@ -207,7 +225,14 @@ class CameraRecovery:
                 or (initial * r.inv()).magnitude() > 0.008):
             self._trail.clear()
         cmd = np.zeros(7)
-        if s["opening"] is not None:
+        if self.conflict(s, receipt) or (
+            self.unexpected_closure and s["opening"] is not None and self._visible(s) < 0.070
+        ):
+            # A visible contradiction is not permission to move. Only an actual
+            # missing frame can enter the bounded, separately guarded retrace.
+            self.unexpected_closure = True
+            self.confirming = None
+        elif s["opening"] is not None:
             gap = self._visible(s)
             if self.confirming is not None and abs(gap - self.confirming) <= 0.003:
                 first, rot = self._candidate

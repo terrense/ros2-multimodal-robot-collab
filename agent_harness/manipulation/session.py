@@ -240,7 +240,7 @@ class Session:
         try:
             command = self._step(s)
             if self.camera is not None and command is not None and self.motion is not None:
-                self.camera.remember(s, command)
+                self.camera.remember(s, command, drive=self.arm.grip)
             return command
         except Exception as error:
             self.failed = True
@@ -263,7 +263,9 @@ class Session:
             self.probe.confirm(s)
             if self.probe.steps:
                 self.log("visibility_acquired", steps=self.probe.steps, source=s["opening_source"])
-        elif self.camera is not None and (s["opening"] is None or self.camera.ticks):
+        elif self.camera is not None and (
+            s["opening"] is None or self.camera.ticks or self.camera.conflict(s, self.arm.receipt())
+        ):
             if self.motion is None:
                 raise ValueError("no active controller during occlusion")
             if self.remaining <= 0:
@@ -276,6 +278,7 @@ class Session:
                 self.log(
                     "visibility_recovery", remaining=self.remaining, tick=self.camera.ticks,
                     source=s["opening_source"], actual_mm=mm(s), retracing=bool(np.any(command)),
+                    unexpected_closure=self.camera.unexpected_closure,
                     osc=command.tolist(),
                 )
                 return command
