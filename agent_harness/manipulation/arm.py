@@ -131,9 +131,9 @@ class Arm:
                 raise _Stop("blocked")
             if stage in {"close", "open"} and max(map(abs, self._report["error_mm"])) > 10:
                 raise _Stop("blocked")
-            if stage == "raise" and self._report["opening_mm"] < self.OPEN_MM:
+            if stage in {"raise", "transit"} and self._report["opening_mm"] < self.OPEN_MM:
                 raise _Stop("open_unconfirmed")
-            if stage in {"transit", "retreat"} and self._report["opening_mm"] > self.EMPTY_MM:
+            if stage == "retreat" and self._report["opening_mm"] > self.EMPTY_MM:
                 raise _Stop("close_unconfirmed")
         if self.contact_only and stage == "wait":
             gap = self._report["opening_mm"]
@@ -589,19 +589,26 @@ class Arm:
         if travel - _millimetres(start)[2] > 6:
             high = np.r_[start[:2], travel / 1000]
             s = yield from self.target(s, high, stage="raise", grip=-1, reserve=13+descent+reserve)
-        # No lateral travel with a possible load. A plateau above the empty
-        # threshold may be an obstruction even if the close command ended.
+        # Closing near the image boundary can take one finger out of view.
+        # Cross at clearance with a verified open hand. Close over the site
+        # where the fingers will actually descend, then check the pose again.
+        self.yaw = args["yaw"]
+        limit = max(36, 2 * self._travel_steps(s["pos"], hover) + 8)
+        s = yield from self.target(
+            s, hover, limit, stage="transit", grip=-1, reserve=13 + descent + reserve
+        )
         self._require(13 + descent + reserve)
         s = yield from self._jaw(s, True, 13)
         gaps = self._report["jaw"]["samples_mm"][-3:]
         self._report["press_close_mm"] = gaps
         if max(gaps) > self.EMPTY_MM or max(gaps) - min(gaps) > 2:
             raise _Stop("close_unconfirmed")
-        if abs(s["pos"][2] - hover[2]) > 0.010:
+        if (
+            abs(s["pos"][2] - hover[2]) > 0.010
+            or np.linalg.norm(s["pos"][:2] - hover[:2]) > self.XY_TOL
+            or np.linalg.norm(self._orientation_error(s)) > self.ROT_TOL
+        ):
             raise _Stop("blocked")
-        self.yaw = args["yaw"]
-        limit = max(36, 2 * self._travel_steps(s["pos"], hover) + 8)
-        s = yield from self.target(s, hover, limit, stage="transit", grip=1, reserve=descent+reserve)
         s, result = yield from self._press_down(s, goal, reserve, 3 * descent)
         self._report.update(press_status=result, press_stop_mm=_millimetres(s["pos"]))
         if result == "close_unconfirmed":

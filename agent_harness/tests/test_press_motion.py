@@ -68,8 +68,8 @@ def test_stroke_is_empty_vertical_and_retracted(height, yaw):
     assert sum(r["stage_steps"].values()) == len(ticks)
     assert list(r["stage_steps"]) == [
         "raise",
-        "close",
         "transit",
+        "close",
         "descend",
         "press",
         "retreat",
@@ -82,6 +82,10 @@ def test_stroke_is_empty_vertical_and_retracted(height, yaw):
     for stage, pos, cmd in ticks:
         if stage in {"close", "transit", "open"}:
             assert pos[2] * 1000 >= max(216, height + 90) - 6
+        if stage == "transit":
+            assert cmd[-1] == -1
+        if stage == "close":
+            np.testing.assert_allclose(pos[:2], [0.015, -0.020], atol=0.006)
         if stage in {"descend", "press", "retreat"}:
             assert np.all(cmd[[0, 1, 3, 4, 5]] == 0) and cmd[-1] == 1
         if stage == "descend":
@@ -140,10 +144,22 @@ def test_high_closure_and_transit_are_checked(fault):
         return s
 
     r, _ = drive(action(), change=change)
-    assert r["status"] == ("blocked" if fault == "drift" else "close_unconfirmed")
+    assert r["status"] == {
+        "drift": "blocked", "obstruction": "close_unconfirmed", "gap": "open_unconfirmed"
+    }[fault]
     assert not {"descend", "press", "retreat", "open"}.intersection(r["stage_steps"])
-    if fault != "gap":
-        assert "transit" not in r["stage_steps"]
+    if fault == "gap":
+        assert "close" not in r["stage_steps"]
+
+
+def test_lateral_or_angular_drift_while_closing_cancels_descent():
+    def shift(stage, s):
+        if stage == "close":
+            s["pos"][0] += 0.0006
+        return s
+
+    r, _ = drive(action(), change=shift)
+    assert r["status"] == "blocked" and "descend" not in r["stage_steps"]
 
 
 @pytest.mark.parametrize("fault", ["stall", "drift", "overshoot"])
