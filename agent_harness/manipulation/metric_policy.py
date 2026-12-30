@@ -74,6 +74,8 @@ def _description(action, region):
         info.update(action["args"])
     else:
         info.update(region=region, xyz_mm=point)
+        if action["skill"] == "grasp":
+            info["auto_lift"] = action["args"].get("lift") != 0
         for field in ("yaw", "clearance"):
             if field in action["args"]:
                 info[field] = action["args"][field]
@@ -118,6 +120,9 @@ def _anchors(request):
         else:
             name = key
         anchors.setdefault(name, (region, action))
+        if region is not None and action["skill"] == "grasp":
+            pinch = {"skill": "grasp", "args": dict(action["args"], lift=0)}
+            anchors.setdefault(f"pinch_{region}", (region, pinch))
     if any(a["skill"] == "move" for a in allowed.values()) and "enter_workspace" not in anchors:
         anchors["translate"] = (None, {"skill": "move", "args": dict(x=0, y=0, z=0)})
         turn = {"skill": "turn", "args": {"dyaw": 0}}
@@ -126,7 +131,7 @@ def _anchors(request):
             and not feedback.outside(d, turn)
             and d["remaining"] >= 6
             and not 5 < d["opening_mm"] <= 12
-            and compact.hold_state(d) != "uncertain"
+            and (compact.hold_state(d) != "uncertain" or (d.get("execution") or {}).get("contact_only"))
         ):
             anchors["turn"] = (None, turn)
     return anchors, ordered
@@ -164,8 +169,17 @@ def context(request, anchors):
     }
     if d.get("spatial_evidence"):
         info["spatial"] = d["spatial_evidence"]
+    if intent := d.get("language", {}).get("intent"):
+        info["contact_intent"] = intent
+    if d.get("attempted_subjects"):
+        info["transfers_attempted_unverified"] = d["attempted_subjects"]
+        info["current_visual_query"] = d["language"]
     if (missed := feedback.stalled_transit(request)) is not None:
         info["stalled_hover_xy_mm"] = missed
+    if stops := request["memory"].get("vertical_stops"):
+        info["vertical_stops"] = stops
+    if hint := grounding.recovery_hint(request):
+        info["recovery"] = hint
     if old:
         info["execution"] = {
             k: old[k]
@@ -177,6 +191,8 @@ def context(request, anchors):
                 "error_mm",
                 "label_conflict",
                 "finger_obstacle",
+                "contact_only",
+                "contact_lost",
             )
             if k in old
         }
@@ -202,8 +218,14 @@ def compile_tool(request, anchors, reply):
     region, base = anchors[name]
     dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
     if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
+        if compact.redundant_jaw(request, base):
+            raise ValueError("redundant jaw command")
         if feedback.repeats_stall(request, base):
             raise ValueError("same stalled approach")
+        if feedback.repeats_descent(request, base):
+            raise ValueError("repeated vertical stop")
+        if compact.repeats_direction(request, base):
+            raise ValueError("same stalled direction")
         return region, base
     d = request["view"]["data"]
     if name == "turn":
@@ -211,8 +233,9 @@ def compile_tool(request, anchors, reply):
             raise ValueError("turn needs zero translation and 5 to 30 degrees in either direction")
         action = {"skill": "turn", "args": {"dyaw": turn}}
     elif name == "translate":
-        if turn or not 4 <= math.hypot(dx, dy, dz) <= 110:
-            raise ValueError("translation needs 4 to 110 mm and zero yaw")
+        limit = 60 if (d.get("execution") or {}).get("contact_only") else 110
+        if turn or not 4 <= math.hypot(dx, dy, dz) <= limit:
+            raise ValueError(f"translation needs 4 to {limit} mm and zero yaw")
         if dz < 0 and d["xyz_mm"][2] + dz < 35:
             raise ValueError("insufficient clearance for free translation")
         action = {"skill": "move", "args": dict(x=dx, y=dy, z=dz)}
@@ -247,6 +270,8 @@ def compile_tool(request, anchors, reply):
             raise ValueError("pinch height")
         u, v = project(((x + dx) / 1000, (y + dy) / 1000, z / 1000), 999)
         args = dict(u=u, v=v, height=z, yaw=(base["args"]["yaw"] + turn + 90) % 180 - 90)
+        if base["args"].get("lift") == 0:
+            args["lift"] = 0
         action = {"skill": "grasp", "args": args}
         nearest, count = _region(d, args)
         if nearest is not r or count != 1 or feedback.finger_margin(args) < 0:
@@ -266,6 +291,10 @@ def compile_tool(request, anchors, reply):
         raise ValueError("workspace or command budget")
     if feedback.repeats_stall(request, action):
         raise ValueError("same stalled approach")
+    if feedback.repeats_descent(request, action):
+        raise ValueError("repeated vertical stop")
+    if compact.repeats_direction(request, action):
+        raise ValueError("same stalled direction")
     if compact.suppress(action, d, request["memory"]["failures"]):
         raise ValueError("recently failed")
     return region, action
@@ -277,11 +306,19 @@ def propose(model, request):
         "Use the current robot tools. Choose an anchor and integer offsets in work-frame mm, "
         "dyaw in degrees. Default offsets are zero. translate needs a nonzero vector "
         "of 4-110 mm with zero yaw. Positive z is up. "
-        "For an RGB pick, alter the grasp point if needed. Other tools need zeros. "
-        "Pick the requested subject. After a supported lift, place at the receiver. "
+        "For an RGB pick or pinch, alter the grasp point if needed. Other tools need zeros. "
+        "Use pick to lift a loose object, then place at the receiver. "
+        "Use pinch to close on an attached part without lifting, then pull or rotate it. "
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    contact_only = (request["view"]["data"].get("execution") or {}).get("contact_only")
+    if contact_only:
+        prompt = (
+            "In-place contact. Choose a short translate of 4-60 mm with zero dyaw, "
+            "wait to inspect, or open to let go when done. Positive z is up. "
+            "Use integer dx,dy,dz in work-frame mm. Default offsets are zero."
+        )
     if "stalled_hover_xy_mm" in info:
         prompt += (
             " The arm stalled before descent. Change approach position, for example by a "
@@ -302,12 +339,13 @@ def propose(model, request):
             if attempt:
                 return None
             info["revise"] = str(exc)[:70]
-            schema = retry_schema(anchors, raw, request["view"]["data"])
+            if "recovery" not in info:
+                schema = retry_schema(anchors, raw, request["view"]["data"])
     options, ids = [first], [rid]
     origin = "anchor" if any(a == first for _, a in ordered) else "metric"
     d = request["view"]["data"]
     # Keep the autonomous contact mechanism available even with no pick slot.
-    region = contact_proposal.opportunity(request)
+    region = None if contact_only else contact_proposal.opportunity(request)
     if region and origin == "anchor" and model.refine_enabled:
         raw = model.call("contact", *contact_proposal.describe(request, region))
         try:
@@ -318,6 +356,25 @@ def propose(model, request):
             options.append(extra)
             ids.append(region["id"])
             model.log("contact_proposal", accepted=True, region=region["id"])
+    # Several wrist angles on one silhouette can fill the shortlist. Keep
+    # both model proposals and expose an independent, already checked probe.
+    if "recovery" in info and first["skill"] != "move":
+        choices = dict(ordered)
+        if probe := grounding.recovery_option(request, choices):
+            options.append(choices[probe])
+            ids.append(None)
+    # An independent language judgment may disagree with the metric proposal.
+    # Compare the two end states at the same checked site, without replacing
+    # a model-proposed offset or changing a depth measurement.
+    if info.get("contact_intent") in {"pull", "push", "rotate"} and len(options) < 3:
+        for key, candidate in ordered:
+            if candidate["skill"] != "grasp" or _id(key) is None:
+                continue
+            pinch = anchors[f"pinch_{_id(key)}"][1]
+            if not any(a["args"].get("lift") == 0 for a in options):
+                options.append(pinch)
+                ids.append(_id(key))
+            break
     for key, action in ordered:
         if len(options) >= 3:
             break
@@ -377,7 +434,8 @@ def select(model, request, plan):
         if a["skill"] == "grasp":
             item["matches_subject"] = rid is not None and rid == _match(d, "subject")
             item["previous_failure_distance_mm"] = _retry_distance(d, a)
-            item["depth_measured"] = any(a["args"] == r.get("depth_contact") for r in d["regions"])
+            pose = {k: v for k, v in a["args"].items() if k != "lift"}
+            item["depth_measured"] = any(pose == r.get("depth_contact") for r in d["regions"])
         if a["skill"] == "release":
             item["matches_receiver"] = rid is not None and rid == _match(d, "destination")
         items.append(item)
@@ -391,6 +449,8 @@ def select(model, request, plan):
             not item.get("depth_measured"),
             not item.get("matches_receiver"),
             not item.get("matches_subject"),
+            item.get("auto_lift") is True
+            and d.get("language", {}).get("intent") in {"pull", "push", "rotate"},
             -item.get("fit", 0),
         )
 
@@ -398,6 +458,8 @@ def select(model, request, plan):
     labels = "ABC"[: len(items)]
     payload = dict(
         goal=d["instruction"],
+        contact_intent=d.get("language", {}).get("intent", "unknown"),
+        contact_only=bool((d.get("execution") or {}).get("contact_only")),
         load=compact.hold_state(d),
         gap_mm=d["opening_mm"],
         previous=feedback.explain(request),
@@ -405,6 +467,11 @@ def select(model, request, plan):
     )
     if d.get("spatial_evidence"):
         payload["spatial"] = d["spatial_evidence"]
+    if hint := grounding.recovery_hint(request):
+        payload["recovery"] = hint
+    if d.get("attempted_subjects"):
+        payload["transfers_attempted_unverified"] = d["attempted_subjects"]
+        payload["current_visual_query"] = d["language"]
     schema = dict(
         type="object",
         additionalProperties=False,
@@ -415,7 +482,8 @@ def select(model, request, plan):
         "selection",
         "Independently choose the most plausible useful motion. Negative fit warns "
         "of infeasibility. Avoid repeating a failed site. Inspect when identity is unclear. "
-        "Transport a held load to the receiver. Output the letter only in JSON.",
+        "For attached parts choose auto_lift=false and manipulate in place. "
+        "Transport a loose load to the receiver. Output the letter only in JSON.",
         payload,
         schema,
     )

@@ -28,6 +28,14 @@ def parse(raw):
     return json.loads(raw, object_pairs_hook=unique, parse_float=reject, parse_constant=reject)
 
 
+def argument_bounds(skill, args):
+    # The ordinary grasp remains byte-compatible. The only extension is an
+    # explicit request to end at closure instead of automatically lifting.
+    if skill == "grasp" and "lift" in args:
+        return {**BOUNDS[skill], "lift": (0, 0)}
+    return BOUNDS[skill]
+
+
 def interpret(raw):
     data = parse(raw)
     if not isinstance(data, dict) or set(data) - {"skill", "args", "reason"}:
@@ -37,16 +45,17 @@ def interpret(raw):
     # An empty optional column has no operational meaning. Never coerce a
     # number or drop a nonempty, unknown argument.
     if type(skill) is str and skill in SKILLS and type(args) is dict:
-        args = {k: v for k, v in args.items() if k in BOUNDS[skill] or v not in (None, "")}
+        bounds = argument_bounds(skill, args)
+        args = {k: v for k, v in args.items() if k in bounds or v not in (None, "")}
     if (
         type(skill) is not str
         or skill not in SKILLS
         or type(args) is not dict
-        or set(args) != set(BOUNDS[skill])
+        or set(args) != set(argument_bounds(skill, args))
         or type(data.get("reason", "")) is not str
     ):
         raise ValueError("invalid action")
-    for k, (lo, hi) in BOUNDS[skill].items():
+    for k, (lo, hi) in argument_bounds(skill, args).items():
         if type(args[k]) is not int or not lo <= args[k] <= hi:
             raise ValueError("invalid argument")
     if skill == "turn" and abs(args["dyaw"]) < 5:

@@ -1,12 +1,49 @@
 """Pure guest/broker agreement on the sensor-only decision protocol."""
 
 import json
+from math import dist
 
-from . import protocol, recovery
+from . import feedback, protocol, recovery
 
 
 def encode(x):
     return json.dumps(x, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _observed_open_start(history, frame):
+    """Certify two open samples at a stationary high start, before any interaction.
+
+    The last-two-command summary alone cannot exclude an earlier pickup. Keep
+    the raw silhouette signal and require an actual jaw receipt, then a dwell.
+    """
+    d = frame["data"]
+    if (
+        len(history) < 2 or not d.get("carried") or d.get("identity") is not None
+        or d["opening_mm"] < 70 or feedback.bounded_entry(d) is None
+        or history[-1]["action"]["skill"] != "wait"
+    ):
+        return False
+    for h in history:
+        prior = h["frame"]["data"]
+        if (
+            h["action"]["skill"] not in {"wait", "open"}
+            or prior.get("identity") is not None
+            or dist(prior["xyz_mm"], d["xyz_mm"]) > 5
+        ):
+            return False
+    for index in reversed(range(len(history))):
+        skill = history[index]["action"]["skill"]
+        sample = d if index == len(history) - 1 else history[index + 1]["frame"]["data"]
+        receipt = sample.get("execution") or {}
+        if (
+            receipt.get("skill") != skill or receipt.get("stage") != skill
+            or receipt.get("status") != "reached" or receipt.get("steps", 0) <= 0
+            or receipt.get("opening_mm") != sample["opening_mm"] or sample["opening_mm"] < 70
+        ):
+            return False
+        if skill == "open":
+            return True
+    return False
 
 
 def public(history, frame, rua, *, variant="rua"):
@@ -19,16 +56,21 @@ def public(history, frame, rua, *, variant="rua"):
     result = dict(view=frame, history=past)
     if rua:
         result["memory"] = recovery.prepare(history, frame, variant)
+        if stops := feedback.repeated_descents(history, frame):
+            result["memory"]["vertical_stops"] = stops
+        if _observed_open_start(history, frame):
+            result["memory"]["observed_open_start"] = True
         # Retain only public evidence for the particular region addressed.
         # A new number at the same image location cannot inherit this rank.
         if history and history[-1]["action"]["skill"] == "grasp":
             prev = history[-1]["frame"]["data"]
             match = prev.get("matches", {}).get("subject", {})
             if match.get("status") == "candidate":
+                pose = {k: v for k, v in history[-1]["action"]["args"].items() if k != "lift"}
                 for region in prev["regions"]:
                     if (
                         region.get("id") == match.get("best_id")
-                        and history[-1]["action"]["args"] in region.get("grasp_hypotheses", [])
+                        and pose in region.get("grasp_hypotheses", [])
                     ):
                         past[-1]["prior_match"] = dict(
                             region=region["id"], margin_milli=match["margin_milli"]

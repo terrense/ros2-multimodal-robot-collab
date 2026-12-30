@@ -127,3 +127,93 @@ fresh observation.
 The second proposal attempt narrows its argument schema after incompatible
 offsets, with an independent parser and controller recheck. Existing
 measurements at revision `3dd894d` predate these two changes.
+
+## In-place contact and recovery
+
+With the metric interface, the language pass predicts the first intended
+operation along with the two visual queries. Only the copied noun phrases
+reach the image ranker. The operation is a hint for proposal and comparison.
+It cannot directly dispatch a command or identify an object.
+
+A `pick_N` lifts after closing. A `pinch_N` uses the same checked site and
+requests `grasp` with the optional integer `lift=0`. Omitting the field keeps
+the usual lift. Depth contacts remain locked to measured geometry. RGB
+offsets still have to resolve to one region with adequate finger clearance.
+For a predicted pull, push or rotation, comparison can include closure
+without a lift even if the first proposal was a conventional pickup.
+
+A stable closure in this mode is provisional contact. It earns no lift or
+transport credit. While `contact_only` is set the controller accepts waits,
+translations of at most 60 mm, guarded wrist turns and explicit opening.
+A new grasp or an automatic placement trajectory is blocked. The next
+observation includes the execution status. Loss of the gap during guarded
+motion or waiting invalidates contact. Joint constraints and contact force
+are unobserved, so the policy cannot claim a secure or compliant grip.
+
+Recent stationary translations and redundant jaw commands can be rejected
+before dispatch. The planner receives the observed stall and a checked
+recovery direction where available. A high start with conflicting silhouette
+evidence requires an observed open check before a bounded vertical entry.
+Motion, gap and image observations determine these checks across tasks.
+
+For the last six actions, the planner can remember two aligned descents
+that stopped at similar heights at least 15 mm above the requested plane.
+A repeat at the same lateral site and wrist angle is withheld. A different
+angle, a shifted site or a higher goal can still be proposed. A moving
+target, changed grip or missing aperture evidence clears the chain. These
+are stop measurements, not a map of obstacle surfaces.
+
+## Reconsidering an object after transfer
+
+On a multi-part instruction, a release with supported prior appearance,
+a measured mid-gap and a completed opening can trigger a new language
+query. The original goal remains visible. A short list of previously
+attempted subjects accompanies the next comparison. This list is not a
+success signal.
+
+Only the optional query pass removes previously attempted noun phrases
+from its input. The language model must return a distinct subject copied
+from the original instruction. The next visual comparison starts with
+fresh references. If the reply is invalid the previous query survives.
+A failed opening, a gap loss or a terminal observation cannot initiate
+a subject change. This covers sequential transfers and does not implement
+a general task-completion detector.
+
+## Optional visibility probe for simulation
+
+A calibrated simulator adapter can opt into `allow_visibility_probe=True`
+when both fingers are out of the initial field of view. A missing aperture
+is explicitly represented by `opening=None` and `opening_source="unobserved"`.
+The adapter supplies an observation pose in the working frame. The session
+can only move laterally toward the centre at a height of at least 180 mm.
+Orientation and jaw commands stay at zero. The adapter must preserve the
+prior drive targets. The maximum step is 25 mm and the total travel limit
+is 240 mm over at most 20 ticks, all charged against the normal horizon.
+
+A stalled or drifting motion, an invalid target or continued absence at
+the observation pose ends the attempt. The planner receives no invented
+gap and cannot dispatch a blind grasp. The first two-view estimate starts
+normal control. A subsequent visibility loss cannot restart this probe.
+This bounded simulated motion provides no claim of obstacle clearance or
+force sensing.
+
+### Handling frames before the first plan
+
+For a stationary, unloaded, open hand with valid aligned depth, setting
+`RUA_EMPTY_VIEW_HOLD_STEPS` to a positive integer enables a single
+interruptible wait before the first decision. The default is zero. Every
+hold consumes a real control step. The observer checks every frame, retains
+at least a third of the horizon and at least 120 ticks for actions, and
+hands the current observation to the planner on a region, possible load,
+drift or missing depth. The wait cannot restart after planning begins.
+
+The separate simulated camera probe can request up to three stationary
+observations at the originally calibrated pose. These share the existing
+20-tick cap. They do not start the empty-view wait. During visual
+acquisition no gripper drive target is used as evidence of contact.
+
+When ordinary region proposals are empty, the RGB front end checks for a
+long, bounded silhouette by separating luminance and chroma from the
+background. The camera projection supplies a span estimate. A recovered
+region is marked wider than the jaw. The ordinary centre pickup remains
+disabled, and any edge contact needs its own evidence.

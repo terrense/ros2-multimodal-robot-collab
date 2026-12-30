@@ -12,7 +12,7 @@ from math import cos, dist, radians, sin, sqrt
 from training import counterfactual as clone_verifier
 
 from . import bank, feedback, rig
-from .protocol import BOUNDS
+from .protocol import BOUNDS, argument_bounds
 
 
 def _target(args):
@@ -103,7 +103,7 @@ def _options(actions):
             and type(a["args"]) is dict
             and a not in actions[:i]
         )
-        bounds = BOUNDS[a["skill"]]
+        bounds = argument_bounds(a["skill"], a["args"])
         _check(a["args"].keys() == bounds.keys())
         for k, (lo, hi) in bounds.items():
             _check(type(a["args"][k]) is int and lo <= a["args"][k] <= hi)
@@ -148,6 +148,10 @@ def _evidence(before, action, after):
             suspect = "open_after_attempt"
         elif gap <= 5:
             suspect = "empty_closure"
+        elif args.get("lift") == 0:
+            # A mid-gap is only a hypothesis of contact. No upward stroke
+            # was requested, so do not award or train on a supported pickup.
+            suspect = None if dist(goal, p) <= 16 else "inconclusive_motion"
         elif not _held(after):
             suspect = "inconclusive_hold"
         elif not motion or _held(before):
@@ -305,7 +309,7 @@ def _duration(d, action, target):
     travel = max(216, args["height"] + 90, target[2], d["xyz_mm"][2])
     path = dist(d["xyz_mm"][:2], target[:2]) + travel - d["xyz_mm"][2]
     path += abs(travel - target[2])
-    if skill == "grasp":
+    if skill == "grasp" and args.get("lift", 1):
         path += max(225, target[2] + 130) - target[2]
     return 24 + round(path / 12)
 
@@ -419,6 +423,9 @@ class _World:
         if skill == "grasp":
             score, note, fit = _fit(d, args, target, self.failures)
             details.update(fit)
+            if args.get("lift") == 0:
+                details["contact_only"] = True
+                return score, "原位闭夹后停住，未抬升，接触状态待复核", details
             if score > 0:
                 self.held = True  # Hypothesis only. Must pass _evidence after execution.
             return score, note, details

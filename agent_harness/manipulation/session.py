@@ -12,12 +12,14 @@ from pathlib import Path
 import numpy as np
 
 from agent_harness.agent.budgets import TURNS
-from agent_harness.manipulation import episode, grounding, rgb
+from agent_harness.manipulation import episode, focus, grounding, rgb
 from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
+from .empty_view import EmptyViewHold
 from .model_transport import LocalModel
+from .visibility import VisibilityProbe
 
 
 class _StreamClosed(episode.End):
@@ -72,12 +74,14 @@ class Session:
         directory=None,
         turns=None,
         ramped_lift=False,
+        allow_visibility_probe=False,
     ):
         self.instruction = instruction
         self.remaining = horizon
         self.turns = int(turns if turns is not None else os.getenv("RUA_MAX_TURNS", "6"))
         if not instruction or self.turns < 1 or self.remaining < 1:
             raise ValueError("a public instruction and positive budgets are required")
+        self.empty_view = EmptyViewHold.configured(horizon)
         self.path = Path(directory or os.environ["RUA_RUN_DIR"]) / uuid.uuid4().hex
         self.path.mkdir(parents=True)
         self._log_lock = threading.Lock()
@@ -87,6 +91,8 @@ class Session:
         self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
         self.backend = Stream(self.turns, self.model)
         self.observer = None
+        self.focus = focus.TransferFocus(instruction)
+        self.probe = VisibilityProbe() if allow_visibility_probe else None
         self.arm = Arm(ramped_lift=ramped_lift)
         self.excluded = ExcludedContact()
         self.motion = None
@@ -132,6 +138,18 @@ class Session:
                 execution=self.arm.receipt(),
                 stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
             )
+        if (
+            self.seq < self.turns and self.remaining > 0
+            and isinstance(self.model, LocalModel) and self.model.interface == "metric"
+        ):
+            revised = self.focus.update(data, self.observer.phrases, self.model)
+            if revised:
+                # Rebuild visual references on the current frame. Keep the
+                # sensor history, decoder, controller and original task.
+                self.observer = grounding.Observer(self.engine, revised)
+                self.log("refocus", attempts=len(self.focus.attempts), phrases=revised)
+            if self.focus.attempts:
+                data["attempted_subjects"] = list(self.focus.attempts)
         self.observer.enrich(s, data)
         excluded = self.excluded.mark(s, data)
         avoided = grounding._destination_contacts(data)
@@ -175,6 +193,7 @@ class Session:
             raise RuntimeError("RUA terminated without an action")
         region = self.model.contact_region(self.seq, action) if isinstance(self.model, LocalModel) else None
         self.observer.remember(s, data, action, refined_region=region)
+        self.focus.remember(action, data)
         self.log("dispatch", action=action)
         self.seq += 1
         self.low = mm(s)
@@ -194,6 +213,23 @@ class Session:
             raise
 
     def _step(self, s):
+        if self.probe is not None and not self.probe.finished:
+            if self.remaining <= 0:
+                self.close()
+                return None
+            if s["opening"] is None:
+                command = self.probe.step(s)
+                self.remaining -= 1
+                self.log(
+                    "visibility_probe", tick=self.probe.steps, remaining=self.remaining,
+                    actual_mm=mm(s), delta_y_mm=round(50 * float(command[1]), 2),
+                )
+                return command
+            self.probe.confirm(s)
+            if self.probe.steps:
+                self.log("visibility_acquired", steps=self.probe.steps, source=s["opening_source"])
+        elif self.probe is not None and s["opening"] is None:
+            raise ValueError("opening lost after initialization")
         if self.motion is not None:
             self.excluded.advance(s)
             here = mm(s)
@@ -215,6 +251,15 @@ class Session:
                 self.backend.frames.put(final)
             self.close()
             return None
+        if self.empty_view is not None and not self.seq and self.probe is None:
+            dwell = self.empty_view
+            command = dwell.step(s, self.remaining)
+            if command is not None:
+                self.remaining -= 1
+                self.log("empty_view_hold", tick=dwell.steps, remaining=self.remaining)
+                return command
+            self.empty_view = None
+            self.log("empty_view_exit", steps=dwell.steps, reason=dwell.reason, remaining=self.remaining)
         self.motion = self._decide(s)
         self.remaining -= 1
         return next(self.motion)
