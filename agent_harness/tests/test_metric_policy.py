@@ -138,6 +138,83 @@ def test_non_menu_contact_can_win_without_exposing_the_menu(monkeypatch):
     assert model.contact_region(0, act) == 7 and model.contact_region(1, act) is None
 
 
+@pytest.mark.parametrize("depth", [True, False])
+def test_contact_without_lift_survives_comparison(monkeypatch, depth):
+    req = scene()
+    d = req["view"]["data"]
+    d.update(instruction="pull the attached part", depth_available=depth)
+    if depth:
+        region = d["regions"][0]
+        region["depth_contact"] = region["grasp_hypotheses"][0]
+    model = LocalModel(lambda *a, **kw: None, interface="metric")
+
+    def call(stage, system, payload, schema):
+        if stage == "proposal":
+            assert payload["anchors"]["pick_7"]["auto_lift"]
+            assert not payload["anchors"]["pinch_7"]["auto_lift"]
+            offsets = dict(dx=0, dy=0, dz=0, dyaw=0) if depth else {}
+            return answer(tool="pinch_7", **offsets)
+        assert stage == "selection"
+        for label, item in payload["choices"].items():
+            if item.get("auto_lift") is False:
+                assert item["depth_measured"] == depth
+                return json.dumps(dict(choice=label))
+        pytest.fail("missing in-place contact")
+
+    monkeypatch.setattr(model, "call", call)
+    act, _ = reason.deliberate(req, [], req["view"], model.transact)
+    assert act["args"]["lift"] == 0 and act["args"]["height"] == (50 if depth else 53)
+    assert model.contact_region(0, act) == 7
+    assert "lift" not in d["regions"][0]["grasp_hypotheses"][0]
+
+
+def test_in_place_next_turn_filters_automatic_lift_and_bounds_motion():
+    req = scene()
+    d = req["view"]["data"]
+    d.update(opening_mm=30, wrist_yaw=0, carried=True,
+             execution=dict(skill="grasp", stage="close", status="reached", contact_only=True))
+    anchors, ordered = mp._anchors(req)
+    assert {"open", "turn", "translate"} <= set(anchors)
+    assert all(a["skill"] in {"move", "open", "wait"} for _, a in ordered)
+    assert mp.context(req, anchors)["execution"]["contact_only"]
+    assert not any(name.startswith(("place_", "pinch_", "pick_")) for name in anchors)
+    move = dict(tool="translate", dx=60, dy=0, dz=0, dyaw=0)
+    assert mp.compile_tool(req, anchors, answer(**move))[1]["args"]["x"] == 60
+    with pytest.raises(ValueError, match="60 mm"):
+        mp.compile_tool(req, anchors, answer(**dict(move, dy=1)))
+
+
+def test_independent_intent_keeps_a_contact_alternative_without_overriding_selection(monkeypatch):
+    req = scene()
+    d = req["view"]["data"]
+    model = LocalModel(lambda *a, **kw: None, interface="metric")
+
+    def call(stage, system, payload, schema):
+        if stage == "language":
+            assert "operation" in schema["required"]
+            return json.dumps(dict(subject="handle", destination="", operation="pull"))
+        if stage == "proposal":
+            return answer(tool="pick_7", dx=0, dy=0, dz=0, dyaw=0)
+        assert stage == "selection"
+        choices = payload["choices"]
+        assert choices["A"]["auto_lift"] is False
+        return json.dumps(dict(choice=next(k for k, v in choices.items() if v.get("auto_lift"))))
+
+    monkeypatch.setattr(model, "call", call)
+    d["language"] = model.phrases("pull the handle")
+    act, options = reason.deliberate(req, [], req["view"], model.transact)
+    assert act["skill"] == "grasp" and "lift" not in act["args"]
+    assert any(a["args"] == dict(act["args"], lift=0) for a in options)
+
+
+def test_contact_intent_cannot_inject_tools(monkeypatch):
+    model = LocalModel(lambda *a, **kw: None, interface="metric")
+    malformed = json.dumps(dict(subject="part", destination="", operation="force_open"))
+    monkeypatch.setattr(model, "call", lambda *a: malformed)
+    with pytest.raises(ValueError, match="intent"):
+        model.phrases("move the part")
+
+
 @pytest.mark.parametrize(
     "change",
     [

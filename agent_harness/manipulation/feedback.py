@@ -105,6 +105,11 @@ def high_entry(data):
     """Offer a vertical move from a high start, never through a load signal."""
     if data["opening_mm"] < 70 or data.get("carried") or data.get("identity"):
         return None
+    return bounded_entry(data)
+
+
+def bounded_entry(data):
+    """Check only the geometry of vertical re-entry. Caller must verify the jaw."""
     x, y, z = data["xyz_mm"]
     maximum = rig.LIMITS[2][1]
     if z <= maximum or any(
@@ -144,7 +149,9 @@ def lower_bound(data, act):
     cost = leg(max(abs(x - start[0]), abs(y - start[1]))) + leg(travel - dz)
     if travel - start[2] > 21:
         cost += leg(travel - start[2])
-    return cost + (13 + leg(max(225, z + 130) - dz) if skill == "grasp" else 14)
+    if skill == "grasp":
+        return cost + 13 + (leg(max(225, z + 130) - dz) if args.get("lift", 1) else 0)
+    return cost + 14
 
 
 def explain(request):

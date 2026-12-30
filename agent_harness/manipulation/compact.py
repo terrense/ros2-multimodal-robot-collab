@@ -5,8 +5,9 @@ No simulator, key, task-name branch or language-specific object heuristic.
 """
 
 import json
+import math
 
-from . import feedback, protocol, recovery
+from . import feedback, protocol, recovery, rig
 
 
 def catalog(data):
@@ -74,6 +75,69 @@ def hold_state(data):
     return "unconfirmed"
 
 
+def redundant_jaw(request, action):
+    """A static jaw command does not move the hand to a contact site."""
+    data = request["view"]["data"]
+    history = request.get("history", [])
+    if action["skill"] == "open" and data["opening_mm"] >= 70:
+        # A high silhouette conflict may need a single active open check
+        # at reset. A later wait cannot renew this permission.
+        if (
+            data.get("carried") and data.get("identity") is None
+            and feedback.bounded_entry(data) is not None
+            and request["view"].get("seq") == len(history)
+            and all(h["action"]["skill"] == "wait" for h in history)
+        ):
+            return None
+        return "already_open"
+    if action["skill"] == "close":
+        if data["opening_mm"] <= 5:
+            return "already_closed"
+        if data["xyz_mm"][2] > rig.LIMITS[2][1]:
+            return "above_workspace"
+        if (
+            len(history) >= 2 and data["opening_mm"] >= 70
+            and [h["action"]["skill"] for h in history[-2:]] == ["close", "open"]
+            and history[-1].get("before", {}).get("opening_mm", 70) <= 5
+            and all(
+                h.get("before", {}).get("xyz_mm")
+                and math.dist(h["before"]["xyz_mm"], data["xyz_mm"]) <= 5
+                for h in history[-2:]
+            )
+        ):
+            return "empty_jaw_cycle"
+    return None
+
+
+def stationary_move(request):
+    """A missed translation with no measured progress, valid for this view only."""
+    d = request["view"]["data"]
+    receipt = d.get("execution") or {}
+    history = request.get("history")
+    if (
+        not history or receipt.get("skill") != "move" or receipt.get("stage") != "move"
+        or receipt.get("status") not in {"blocked", "timeout"}
+        or history[-1]["action"]["skill"] != "move"
+        or receipt.get("guarded_move") or receipt.get("grip_changed")
+        or 5 < d["opening_mm"] < 70
+    ):
+        return None
+    start = history[-1].get("before", {}).get("xyz_mm")
+    delta = [history[-1]["action"]["args"][axis] for axis in "xyz"]
+    if start and math.dist(start, d["xyz_mm"]) <= 5 and math.hypot(*delta) >= 10:
+        return delta
+    return None
+
+
+def repeats_direction(request, action):
+    """Catch a rescaled failed translation, including a metric tool alias."""
+    if action["skill"] != "move" or not (old := stationary_move(request)):
+        return False
+    new = [action["args"][axis] for axis in "xyz"]
+    dot = sum(x * y for x, y in zip(old, new, strict=True))
+    return dot > 0.94 * math.hypot(*old) * math.hypot(*new)
+
+
 def suppress(action, data, failures):
     """A progressing transit may be offered once more, never auto-executed."""
     recent = failures[-2:]
@@ -113,6 +177,8 @@ def available(request):
     held = hold_state(data) in {"supported", "uncertain"}
 
     def allowed(action):
+        if redundant_jaw(request, action) or repeats_direction(request, action):
+            return False
         if held and action["skill"] == "grasp":
             return False
         if action["skill"] == "release" and not 5 < data["opening_mm"] < 70:

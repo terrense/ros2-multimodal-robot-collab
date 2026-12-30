@@ -102,9 +102,28 @@ class LocalModel:
         return content
 
     def phrases(self, instruction):
-        return grounding.queries(
-            instruction, self.call("language", *grounding.language_request(instruction))
-        )
+        from . import protocol
+
+        prompt, text, schema = grounding.language_request(instruction)
+        if self.interface != "metric":
+            return grounding.queries(instruction, self.call("language", prompt, text, schema))
+        prompt = (
+            'Classify the first physical action in the instruction. Choose "lift" for a pick, '
+            'carry or transfer, "pull" for pulling or opening an attached part, "push" for '
+            'pushing or closing, "rotate" for turning or twisting, "other" if unclear. '
+        ) + prompt
+        schema["properties"] = {
+            "operation": {"type": "string", "enum": ["lift", "pull", "push", "rotate", "other"]},
+            **schema["properties"],
+        }
+        schema["required"].insert(0, "operation")
+        result = protocol.parse(self.call("language", prompt, text, schema))
+        if not isinstance(result, dict):
+            raise ValueError("malformed mention extraction")
+        intent = result.pop("operation", "other")
+        if intent not in schema["properties"]["operation"]["enum"]:
+            raise ValueError("unknown contact intent")
+        return dict(grounding.queries(instruction, json.dumps(result)), intent=intent)
 
     def _refine(self, data, result):
         region = contact_proposal.opportunity(data)

@@ -63,7 +63,7 @@ class Observer:
             self.reference = None
             self.identity = None
             self.receiver = self.offset = None
-            a = action["args"]
+            a = {k: v for k, v in action["args"].items() if k != "lift"}
             for region in data["regions"]:
                 if a in region.get("grasp_hypotheses", []) or region["id"] == refined_region:
                     self.reference = (sensors, region)
@@ -97,7 +97,7 @@ class Observer:
         data["language"] = dict(self.phrases)
         data["matches"] = {}
         for role, phrase in self.phrases.items():
-            if phrase and data["regions"]:
+            if role in {"subject", "destination"} and phrase and data["regions"]:
                 data["matches"][role] = self.engine.rank(sensors, data["regions"], phrase)
         if self.reference is None or not 5 < data["opening_mm"] < 70:
             spatial.resolve(self.engine, sensors, data)
@@ -228,6 +228,12 @@ def actions(request, *, rejected=None):
     )
     if memory is not None:
         entry = feedback.high_entry(data)
+        if (
+            memory.get("observed_open_start") and data.get("carried")
+            and data.get("identity") is None and data["opening_mm"] >= 70
+            and not memory["failures"]
+        ):
+            entry = feedback.bounded_entry(data)
         if entry is not None:
             result["enter_workspace"] = entry
         footprint = feedback.footprint(request)
@@ -262,6 +268,14 @@ def actions(request, *, rejected=None):
         protocol.interpret(json.dumps(action))
         if action in allowed.values():
             continue
+        if (data.get("execution") or {}).get("contact_only") and (
+            action["skill"] not in {"move", "turn", "wait", "open"}
+            or name == "enter_workspace"
+            or (action["skill"] == "move" and math.hypot(*action["args"].values()) > 60)
+        ):
+            if rejected is not None:
+                rejected[name] = "in_place_contact"
+            continue
         if memory is not None:
             load = compact.hold_state(data)
             why = None
@@ -269,10 +283,8 @@ def actions(request, *, rejected=None):
                 why = "inspect_retention"
             elif initial_conflict and action["skill"] in {"open", "close", "release"}:
                 why = "initial_load_unverified"
-            elif action["skill"] == "open" and data["opening_mm"] >= 70 and (
-                data.get("execution") or {}
-            ).get("skill") == "open":
-                why = "already_open"
+            elif jaw := compact.redundant_jaw(request, action):
+                why = jaw
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
             elif action["skill"] == "grasp" and action["args"] in destination:
@@ -301,6 +313,8 @@ def actions(request, *, rejected=None):
                 why = "below_controller_minimum"
             elif feedback.repeats_stall(request, action):
                 why = "stationary_transit"
+            elif compact.repeats_direction(request, action):
+                why = "stationary_move"
             elif compact.suppress(action, data, memory["failures"]):
                 why = "recent_failure"
             if why:
@@ -417,12 +431,78 @@ def menu(request):
     return available, evidence
 
 
+def recovery_hint(request):
+    """Measured failure only. Never infer an object, successful grasp or free path."""
+    if "memory" not in request or not request.get("history"):
+        return None
+    d = request["view"]["data"]
+    receipt = d.get("execution") or {}
+    if (
+        compact.hold_state(d) != "unconfirmed" or 5 < d["opening_mm"] < 70
+        or receipt.get("transport_gap_lost") or receipt.get("track_start_tick") is not None
+    ):
+        return None
+    if request["memory"].get("observed_open_start"):
+        return "Two full-open samples above the workspace. Only vertical entry can reach a hover."
+    if direction := compact.stationary_move(request):
+        return f"No progress along {direction} mm. Change direction before retrying."
+    if receipt.get("skill") == "grasp" and receipt.get("status") in {"blocked", "timeout"}:
+        return "A reach failed. Compare a different approach with a change of view."
+    history = request["history"][-2:]
+    if receipt.get("status") != "reached" or any(
+        not h.get("before", {}).get("xyz_mm") or math.dist(h["before"]["xyz_mm"], d["xyz_mm"]) > 5
+        for h in history
+    ):
+        return None
+    if receipt.get("skill") == "close" and d["opening_mm"] <= 5:
+        return "The jaw closed in place with no load confirmed. A jaw command does not move the hand."
+    if (
+        len(history) == 2 and not d.get("depth_available")
+        and all(h["action"]["skill"] in {"open", "wait", "close"} for h in history)
+    ):
+        return "The hand stayed in place twice. Consider a new view or contact instead of another dwell."
+    return None
+
+
+def recovery_option(request, choices):
+    """Reserve a checked, non-descending view alternative after a failed reach."""
+    if not recovery_hint(request):
+        return None
+    if "enter_workspace" in choices:
+        return "enter_workspace"
+    d = request["view"]["data"]
+    here = d["xyz_mm"]
+    blocked = compact.stationary_move(request) or (d.get("execution") or {}).get("error_mm")
+    candidates = []
+    for name, action in choices.items():
+        if action["skill"] != "move":
+            continue
+        a = action["args"]
+        if a["z"] < 0 or (here[2] < 150 and a["z"] == 0):
+            continue
+        goal = [p + a[k] for p, k in zip(here, "xyz", strict=True)]
+        if any(
+            h.get("before", {}).get("xyz_mm") and math.dist(goal, h["before"]["xyz_mm"]) <= 10
+            for h in request["history"][-2:]
+        ):
+            continue
+        # Above the table, prefer an orthogonal view change over pushing
+        # into the failed path. At low clearance only a retreat is eligible.
+        projection = sum(a[k] * v for k, v in zip("xyz", blocked, strict=True)) if blocked else 0
+        if projection > 0:
+            continue
+        candidates.append(((a["z"] == 0, projection), name))
+    return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
+
+
 def visual_option(request, choices):
     """One additional semantic hypothesis. It cannot replace a model proposal."""
     if "memory" not in request:
         return None
     if "enter_workspace" in choices:
         return "enter_workspace"
+    if probe := recovery_option(request, choices):
+        return probe
     d = request["view"]["data"]
     candidates = []
     for role, skill in (("subject", "grasp"), ("destination", "release")):
@@ -518,6 +598,8 @@ def prepare(stage, request, *, refined=None):
         context["appearance"] = data.get("identity", {}).get("status", "unknown")
         m = request["memory"]
         context["failures"] = [e["suspect"] for e in m["failures"]]
+        if hint := recovery_hint(request):
+            context["recovery"] = hint
         if feedback.narrow_stop(data):
             context["previous"] = "transport_gap_unverified"
         context["recalled"] = m["recalled"]

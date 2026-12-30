@@ -127,3 +127,31 @@ fresh observation.
 The second proposal attempt narrows its argument schema after incompatible
 offsets, with an independent parser and controller recheck. Existing
 measurements at revision `3dd894d` predate these two changes.
+
+## In-place contact and recovery
+
+With the metric interface, the language pass predicts the first intended
+operation along with the two visual queries. Only the copied noun phrases
+reach the image ranker. The operation is a hint for proposal and comparison.
+It cannot directly dispatch a command or identify an object.
+
+A `pick_N` lifts after closing. A `pinch_N` uses the same checked site and
+requests `grasp` with the optional integer `lift=0`. Omitting the field keeps
+the usual lift. Depth contacts remain locked to measured geometry. RGB
+offsets still have to resolve to one region with adequate finger clearance.
+For a predicted pull, push or rotation, comparison can include closure
+without a lift even if the first proposal was a conventional pickup.
+
+A stable closure in this mode is provisional contact. It earns no lift or
+transport credit. While `contact_only` is set the controller accepts waits,
+translations of at most 60 mm, guarded wrist turns and explicit opening.
+A new grasp or an automatic placement trajectory is blocked. The next
+observation includes the execution status. Loss of the gap during guarded
+motion or waiting invalidates contact. Joint constraints and contact force
+are unobserved, so the policy cannot claim a secure or compliant grip.
+
+Recent stationary translations and redundant jaw commands can be rejected
+before dispatch. The planner receives the observed stall and a checked
+recovery direction where available. A high start with conflicting silhouette
+evidence requires an observed open check before a bounded vertical entry.
+Motion, gap and image observations determine these checks across tasks.

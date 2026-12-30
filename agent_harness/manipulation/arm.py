@@ -37,6 +37,7 @@ class Arm:
             raise TypeError("ramped_lift must be a boolean")
         self.ramped_lift = ramped_lift
         self.grip = -1
+        self.contact_only = False
         self.yaw = 0
         self._report = {}
         self._track = None
@@ -92,6 +93,12 @@ class Arm:
         counts = self._report["stage_steps"]
         stage = self._report["stage"]
         counts[stage] = counts.get(stage, 0) + 1
+        if self.contact_only and stage == "wait":
+            gap = self._report["opening_mm"]
+            if not self.EMPTY_MM < gap < self.OPEN_MM:
+                self.contact_only = False
+                self._report["contact_lost"] = True
+                raise _Stop("empty_closure" if gap <= self.EMPTY_MM else "close_unconfirmed")
         if self._requested_label and stage == "descend" and self._report["skill"] == "grasp":
             self._check_label(s)
         if self._track is not None and stage in {"raise", "transit", "descend"}:
@@ -376,7 +383,7 @@ class Arm:
             s = yield from self._send(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, command]))
         return s
 
-    def _jaw(self, s, close, n, goal=None):
+    def _jaw(self, s, close, n, goal=None, *, lift=True):
         self._stage(s, "close" if close else "open", s["pos"] if goal is None else goal)
         self._require(n)
         # Track preload closure or the minimum open clearance, without assuming
@@ -408,7 +415,8 @@ class Arm:
             if tick >= n:
                 if not closing_fast():
                     break
-                self._require(1 + self._travel_steps(s["pos"][2], max(0.225, goal[2] + 0.13)))
+                reserve = self._travel_steps(s["pos"][2], max(0.225, goal[2] + 0.13)) if lift else 0
+                self._require(1 + reserve)
                 jaw["settle_steps"] = tick - n + 1
             s = yield from self.keep(s, 1, grip=1 if close else -1)
             gap = max(0.0, float(s["opening"]))
@@ -428,6 +436,19 @@ class Arm:
     def _plan(self, s, name, a):
         source = s
         start = np.asarray(s["pos"])
+        if self.contact_only:
+            if not self.EMPTY_MM < self._report["opening_mm"] < self.OPEN_MM:
+                self.contact_only = False
+                self._report["contact_lost"] = True
+                if name != "open":
+                    raise _Stop("empty_closure" if self._report["opening_mm"] <= self.EMPTY_MM
+                                else "close_unconfirmed")
+            elif name not in {"wait", "move", "turn", "open"} or (
+                name == "move" and np.linalg.norm([a[k] for k in "xyz"]) > 60
+            ):
+                # In-place contact may involve a constrained object. A release
+                # trajectory would automatically lift it before opening.
+                raise _Stop("blocked")
         if name in ("wait", "open", "close"):
             n = a["steps"] if name == "wait" else 12
             if n < 1:
@@ -438,6 +459,8 @@ class Arm:
                 yield from self.keep(s, n)
             else:
                 yield from self._jaw(s, name == "close", n)
+                if name == "open":
+                    self.contact_only = False
             return
         if name == "turn":
             current = self.measured_yaw(s)
@@ -487,7 +510,10 @@ class Arm:
         lift_z = max(0.225, z + 0.13)
         opening_steps = 14
         closing_steps = 13
-        reserve = (closing_steps + self._travel_steps(goal[2], lift_z)) if grasp else opening_steps
+        lift = a.get("lift", 1) != 0
+        reserve = closing_steps if grasp else opening_steps
+        if grasp and lift:
+            reserve += self._travel_steps(goal[2], lift_z)
         estimate = self._travel_steps(raised, hover) + self._travel_steps(hover, goal) + reserve
         if raised is not start:
             estimate += self._travel_steps(start, raised)
@@ -572,9 +598,12 @@ class Arm:
             yield from self._jaw(s, False, opening_steps, goal)
             return
         self._require(reserve)
-        s = yield from self._jaw(s, True, closing_steps, goal)
+        s = yield from self._jaw(s, True, closing_steps, goal, lift=lift)
         if self._report["opening_mm"] <= self.EMPTY_MM:
             raise _Stop("empty_closure")
+        if not lift:
+            self.contact_only = True
+            return
         yield from self.target(s, [x, y, lift_z], stage="lift")
 
     def execute(self, s, action, remaining=None, *, requested_label=None):
@@ -604,8 +633,13 @@ class Arm:
         try:
             yield from self._plan(s, action["skill"], action["args"])
         except _Stop as stopped:
+            if self._report.get("transport_gap_lost"):
+                self.contact_only = False
             self._report["status"] = str(stopped)
             if self._report["steps"] == 0:
                 yield from self._send(np.zeros(7))
             return
+        finally:
+            if self.contact_only:
+                self._report["contact_only"] = True
         self._report["status"] = "reached"
