@@ -62,6 +62,11 @@ def test_follow_uses_only_selected_cap_with_consistent_recent_motion():
         if tick < 12:
             assert track.motion(tick) is None
     pos, velocity = track.motion(21)
+    stamp, fit, _ = track.measured_motion(26)
+    assert stamp == 21
+    np.testing.assert_allclose(fit, pos)
+    assert track.descent_reference(23) is not None
+    assert track.descent_reference(24) is None
     np.testing.assert_allclose(pos, [35, -9], atol=2)
     np.testing.assert_allclose(velocity, [0, 1], atol=0.16)
     assert track.motion(28) is None
@@ -148,11 +153,14 @@ def test_contact_follow_reaches_updated_pose_and_still_requires_a_load():
     assert report["steps"] == t
 
 
-@pytest.mark.parametrize("occluded", [True, False])
-def test_follow_stop_distinguishes_age_and_total_displacement(occluded):
+@pytest.mark.parametrize("occluded,refresh", [(True, False), (False, False), (False, True)])
+def test_follow_stop_distinguishes_age_and_total_displacement(occluded, refresh, monkeypatch):
     from agent_harness.manipulation.arm import Arm
 
     arm = Arm()
+    if not refresh:
+        # Exercise both original stops when a new reference is unavailable.
+        monkeypatch.setattr(depth.ContactTrack, "descent_reference", lambda *_: None)
     s = scene(center=(0.035, -0.03), yaw=0)
     s["pos"] = np.array([-0.14, -0.03, 0.26])
     _, cap = depth.add_contacts(s, [])[0]
@@ -169,12 +177,34 @@ def test_follow_stop_distinguishes_age_and_total_displacement(occluded):
         except StopIteration:
             break
     report = arm.receipt()
+    if refresh:
+        assert report["track_handoff_tick"] == report["stage_steps"]["transit"]
+        assert report["track_handoff_age"] <= 2 and report["track_handoff_mm"] <= 95
+        assert report["correction_mm"][1] > 95 and "track_expired" not in report
+        assert report["status"] == "close_unconfirmed"
+        return
     assert report["status"] == "blocked" and report["track_expired"]
+    if occluded:
+        assert report["steps"] == 15 + 19
     assert report["track_stale"] is occluded
     assert report["track_shift_exceeded"] is not occluded
     assert (report["track_age_ticks"] > 18) is occluded
     assert (report["rejected_shift_um"] > 95000) is not occluded
     assert "close" not in report["stage_steps"]
+
+
+def test_handoff_requires_consistent_unobstructed_recent_samples():
+    _, cap = depth.add_contacts(scene(), [])[0]
+    track = depth.ContactTrack(cap)
+    track.samples = [(t, 0, t) for t in range(0, 24, 3)]
+    np.testing.assert_allclose(track.descent_reference(21), [0, 21])
+    track.obstructed = 1
+    assert track.descent_reference(21) is None
+    track.obstructed = 0
+    track.samples.pop(2)
+    assert track.descent_reference(21) is None
+    track.samples = [(t, 0, 1.5 * t if t < 12 else 12 + 0.5 * t) for t in range(0, 24, 3)]
+    assert track.descent_reference(21) is None
 
 
 def test_absent_and_empty_depth_preserve_rgb():

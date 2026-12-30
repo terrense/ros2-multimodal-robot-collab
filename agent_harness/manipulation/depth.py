@@ -151,6 +151,7 @@ class ContactTrack:
         self.samples = [(0, *cap["xyz_mm"][:2])]
         self.obstructed = int(cap.get("finger_obstacle", False))
         self.lost = False
+        self.ambiguous = False
 
     def observe(self, tick, sensors):
         if self.lost or tick % 3:
@@ -171,6 +172,7 @@ class ContactTrack:
                 near.append((px, py, r.get("finger_obstacle", False)))
         if len(near) > 1:
             self.lost = True
+            self.ambiguous = True
         elif near:
             px, py, blocked = near[0]
             self.samples.append((tick, px, py))
@@ -189,3 +191,32 @@ class ContactTrack:
         if not 0.4 <= np.linalg.norm(velocity) <= 2 or errors.max() > 3:
             return None
         return center + (tick - time.mean()) * velocity, velocity
+
+    def measured_motion(self, tick):
+        """Timestamp the fitted position at the last measurement, never at a prediction."""
+        estimate = self.motion(tick)
+        if estimate is None:
+            return None
+        stamp = self.samples[-1][0]
+        center, velocity = estimate
+        return stamp, center - (tick - stamp) * velocity, velocity
+
+    def descent_reference(self, tick):
+        """Confirm the tracked patch again at clearance before a single descent."""
+        estimate = self.measured_motion(tick)
+        if estimate is None or self.obstructed or len(self.samples) < 8:
+            return None
+        stamp, center, velocity = estimate
+        if not 0 <= tick - stamp <= 2:
+            return None
+        recent = np.asarray(self.samples[-8:], dtype=float)
+        if not np.all(np.diff(recent[:, 0]) == 3):
+            return None
+        # Reject a velocity change hidden by the fit over the entire track.
+        for window in (recent[:4], recent[4:]):
+            slope = (window[-1, 1:] - window[0, 1:]) / 9
+            if np.linalg.norm(slope - velocity) > 0.4:
+                return None
+        if np.linalg.norm(center - self.samples[0][1:]) > 95:
+            return None
+        return center

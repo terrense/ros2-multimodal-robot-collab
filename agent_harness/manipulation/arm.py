@@ -83,6 +83,9 @@ class Arm:
         counts[stage] = counts.get(stage, 0) + 1
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
+            if self._track.ambiguous:
+                self._report["track_ambiguous"] = True
+                raise _Stop("blocked")
             if stage in {"transit", "descend"} and self._track.obstructed >= 2:
                 self._report["finger_obstacle"] = True
                 raise _Stop("blocked")
@@ -134,26 +137,29 @@ class Arm:
                 # Once the selected patch has a reliable velocity, stop
                 # chasing the original waypoint. Keep the same clearance.
                 tick = self._report["steps"]
-                estimate = self._track.motion(tick)
+                estimate = self._track.measured_motion(tick)
                 if estimate is not None:
-                    follow = tick, *estimate
+                    follow = estimate
                     self._report["track_start_tick"] = tick
                     self._report["track_samples"] = len(self._track.samples)
-                    self._report["velocity_um_per_tick"] = _millimetres(estimate[1])
+                    self._report["velocity_um_per_tick"] = _millimetres(estimate[2])
                     best, stale, stable = np.inf, 0, 0
             if follow is not None:
                 # A short lead covers the final settling samples and initial
                 # finger travel. Stop extrapolating through long occlusions.
                 tick = self._report["steps"]
-                current = self._track.motion(tick)
+                current = self._track.measured_motion(tick)
                 if current is not None:
-                    follow = tick, *current
+                    follow = current
                 self._follow = follow
                 stamp, center, velocity = follow
                 predicted = center + (tick - stamp + 3) * velocity
                 correction = predicted - self._track.samples[0][1:]
                 age = tick - stamp
-                shift = float(np.linalg.norm(correction))
+                # The absolute correction is still measured from the original
+                # pick. The descent guard can use a freshly verified hover fix.
+                delta = correction if self._descent_origin is None else predicted - self._descent_origin
+                shift = float(np.linalg.norm(delta))
                 if age > 18 or shift > 95:
                     # Keep correction_mm as the last accepted offset. The
                     # rejected request can hit either guard, or both.
@@ -385,16 +391,16 @@ class Arm:
         follow = self._follow
         if grasp:
             tick = self._report["steps"]
-            measured = self._track.motion(tick) if self._track is not None else None
+            measured = self._track.measured_motion(tick) if self._track is not None else None
             if follow is not None:
                 # Transit already settled against the moving pose. Preserve
                 # the same observation age through a brief occlusion.
                 goal[:2] = hover[:2]
             elif measured is not None:
-                center, velocity = measured
+                _, _, velocity = measured
                 self._report["track_samples"] = len(self._track.samples)
                 self._report["velocity_um_per_tick"] = _millimetres(velocity)
-                follow = tick, center, velocity
+                follow = measured
                 # Recenter at full clearance before descending.
                 s = yield from self.target(
                     s, hover, stage="transit", reserve=reserve, grip=transit_grip, follow=follow
@@ -415,6 +421,18 @@ class Arm:
                     )
             if self._report["opening_mm"] < self.OPEN_MM:
                 raise _Stop("open_unconfirmed")
+            if follow is not None:
+                # Exactly one handoff after reaching hover. Never renew the
+                # reference while descending, extrapolating or retrying.
+                tick = self._report["steps"]
+                self._descent_origin = self._track.descent_reference(tick)
+                if self._descent_origin is not None:
+                    prior = self._track.samples[0][1:]
+                    self._report.update(
+                        track_handoff_tick=tick,
+                        track_handoff_age=tick - self._track.samples[-1][0],
+                        track_handoff_mm=round(float(np.linalg.norm(self._descent_origin - prior))),
+                    )
         # A release height can coincide exactly with the transit waypoint.
         # In that case the very same target has just passed the checks above.
         if grasp or not np.array_equal(hover, goal):
@@ -443,6 +461,7 @@ class Arm:
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
         self._track = None
+        self._descent_origin = None
         self._follow = None
         self._report = dict(
             skill=action["skill"],
