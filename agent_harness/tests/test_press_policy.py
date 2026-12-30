@@ -114,6 +114,15 @@ def test_failed_descent_with_a_distant_ambiguous_replacement_needs_inspection():
     assert not feedback.displaced_subject(req)
 
 
+def test_visual_conflict_during_open_transit_does_not_authorize_release():
+    req = request_at_surface()
+    d = req["view"]["data"]
+    d.update(carried=True, opening_mm=59, hand_pixels=400)
+    d["execution"] = dict(skill="press", stage="transit", status="open_unconfirmed",
+                          grip_changed=False, opening_mm=59)
+    assert {a["skill"] for a in grounding.actions(req).values()} == {"wait"}
+
+
 def test_open_hand_stalled_near_support_and_lost_all_visual_contacts():
     req = scene()
     d = req["view"]["data"]

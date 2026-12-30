@@ -107,7 +107,7 @@ class Arm:
         if self._left() < steps:
             raise _Stop("insufficient_budget")
 
-    def _send(self, cmd):
+    def _send(self, cmd, *, confirming_open=False):
         self._require(1)
         self._report["steps"] += 1
         if cmd[-1]:
@@ -131,8 +131,34 @@ class Arm:
                 raise _Stop("blocked")
             if stage in {"close", "open"} and max(map(abs, self._report["error_mm"])) > 10:
                 raise _Stop("blocked")
-            if stage in {"raise", "transit"} and self._report["opening_mm"] < self.OPEN_MM:
-                raise _Stop("open_unconfirmed")
+            if (
+                stage in {"raise", "transit"} and not confirming_open
+                and self._report["opening_mm"] < self.OPEN_MM
+            ):
+                if (
+                    s.get("opening_source") != "two_view_rgb_estimate" or self.grip != -1
+                    or self._report["grip_changed"] or s["pos"][2] < 0.180
+                    or self._report.get("press_open_checks") or self._left() < 2
+                ):
+                    raise _Stop("open_unconfirmed")
+                # One visual outlier while crossing at clearance is not a
+                # load or a release request. Stop all six axes, retain the
+                # drive, and demand two fresh and consistent open readings.
+                origin = np.asarray(s["pos"]).copy()
+                attitude = Rotation.from_quat(s["quat"])
+                gaps = []
+                self._report["press_open_checks"] = gaps
+                for _ in range(2):
+                    s = yield from self._send(np.zeros(7), confirming_open=True)
+                    gaps.append(self._report["opening_mm"])
+                    if (
+                        s.get("opening_source") != "two_view_rgb_estimate"
+                        or gaps[-1] < self.OPEN_MM or max(gaps) - min(gaps) > 3
+                        or s["pos"][2] < 0.180
+                        or np.linalg.norm(s["pos"] - origin) > 0.010
+                        or (attitude * Rotation.from_quat(s["quat"]).inv()).magnitude() > 0.060
+                    ):
+                        raise _Stop("open_unconfirmed")
             if stage == "retreat" and self._report["opening_mm"] > self.EMPTY_MM:
                 raise _Stop("close_unconfirmed")
         if self.contact_only and stage == "wait":

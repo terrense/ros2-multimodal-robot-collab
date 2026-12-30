@@ -252,10 +252,17 @@ def actions(request, *, rejected=None):
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
     allowed = {}
+    receipt = data.get("execution") or {}
+    press_conflict = (
+        receipt.get("skill") == "press" and receipt.get("status") == "open_unconfirmed"
+        and receipt.get("stage") in {"raise", "transit"} and receipt.get("grip_changed") is False
+        and 5 < data.get("opening_mm", 0) < 70
+    )
     inspect = (
         memory is not None
-        and feedback.narrow_stop(data)
-        and (data.get("carried") or data.get("identity") is not None)
+        and (press_conflict or (
+            feedback.narrow_stop(data) and (data.get("carried") or data.get("identity") is not None)
+        ))
         and data["remaining"] >= 2
     )
     if inspect:

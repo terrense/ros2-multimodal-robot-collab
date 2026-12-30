@@ -152,6 +152,26 @@ def test_high_closure_and_transit_are_checked(fault):
         assert "close" not in r["stage_steps"]
 
 
+@pytest.mark.parametrize("readings", [[59, 80, 80], [59, 59], [59, 80, 74]])
+def test_high_visual_outlier_stops_and_requires_two_fresh_open_readings(readings):
+    samples = iter(readings)
+
+    def change(stage, s):
+        if stage == "transit":
+            s["opening"] = next(samples, 80) / 1000
+        return s
+
+    r, ticks = drive(action(), start=sample(opening_source="two_view_rgb_estimate"), change=change)
+    expected = readings[1:]
+    assert r["press_open_checks"] == expected
+    i = next(i for i, (stage, _, _) in enumerate(ticks) if stage == "transit")
+    assert all(not cmd.any() for _, _, cmd in ticks[i + 1:i + 1 + len(expected)])
+    if expected == [80, 80]:
+        assert r["status"] == "reached"
+    else:
+        assert r["status"] == "open_unconfirmed" and "close" not in r["stage_steps"]
+
+
 def test_lateral_or_angular_drift_while_closing_cancels_descent():
     def shift(stage, s):
         if stage == "close":
