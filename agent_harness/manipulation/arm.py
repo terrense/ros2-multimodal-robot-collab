@@ -200,7 +200,8 @@ class Arm:
                 and angle <= self.ROT_TOL
             )
             if placing:
-                if previous_pos is not None and np.linalg.norm(s["pos"] - previous_pos) > 0.003:
+                travel = s["pos"] - previous_pos if previous_pos is not None else np.zeros(3)
+                if np.linalg.norm(travel) > 0.003:
                     stable = 0
                 previous_pos = np.asarray(s["pos"]).copy()
             stable = stable + 1 if near else 0
@@ -238,6 +239,15 @@ class Arm:
                 self._report["extended_" + ("descent" if stage == "descend" else stage)] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
+            if placing and stage in {"transit", "move"}:
+                # Brake a moving load before the pose gate. Subtract up to
+                # two measured steps along the approach, never more than
+                # 10 mm or the residual itself. Never accelerate a retreat.
+                distance_left = float(np.linalg.norm(dp))
+                if distance_left > 0:
+                    toward = float(np.dot(travel, dp)) / distance_left
+                    brake = min(0.010, distance_left, 2 * max(0, toward))
+                    dp = dp * (1 - brake / distance_left)
             if stage == "descend" and not placing:
                 # At 50 mm per full OSC command, gain 36 can request 1.8 times
                 # the remaining displacement. Taper to 0.9 near contact. Keep
