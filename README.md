@@ -5,7 +5,7 @@
 
 从两路相机和机械臂自身反馈出发，让模型选择技能，依据执行回执和新观测决定是否重试。项目关注决策、工具调用、恢复记忆与验证。主线不包含仿真世界、测试题、模型权重或预录动作。
 
-[改动与验收](docs/HARNESS_PROGRESS.md) · [OpenRUA 源码审计](docs/OPENRUA_AUDIT.md) · [Uni Robot Agent 源码审计](docs/UNI_AUDIT.md) · [三方对照](docs/COMPARISON.md) · [操作接口](agent_harness/manipulation/README.md) · [CI 复盘](docs/CI_REVIEW.md) · [独立评测仓库](https://github.com/terrense/rua-crossbench/tree/main) · [旧版完整归档](https://github.com/terrense/ros2-multimodal-robot-collab/tree/archive/pre-core-20261228)
+[改动与验收](docs/HARNESS_PROGRESS.md) · [OpenRUA 源码审计](docs/OPENRUA_AUDIT.md) · [Uni Robot Agent 源码审计](docs/UNI_AUDIT.md) · [RPent 工具与反馈对照](docs/RPENT_AUDIT.md) · [三方对照](docs/COMPARISON.md) · [操作接口](agent_harness/manipulation/README.md) · [CI 复盘](docs/CI_REVIEW.md) · [独立评测仓库](https://github.com/terrense/rua-crossbench/tree/main) · [旧版完整归档](https://github.com/terrense/ros2-multimodal-robot-collab/tree/archive/pre-core-20261228)
 
 [2026-12-29 本地 LIBERO 消融记录](docs/CPU_ABLATION_20261229.md) · [独立评测记录（需仓库权限）](https://github.com/terrense/rua-crossbench/tree/main/docs/ablate32-full)
 
