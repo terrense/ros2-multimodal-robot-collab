@@ -171,6 +171,9 @@ def context(request, anchors):
         info["spatial"] = d["spatial_evidence"]
     if intent := d.get("language", {}).get("intent"):
         info["contact_intent"] = intent
+    if d.get("attempted_subjects"):
+        info["transfers_attempted_unverified"] = d["attempted_subjects"]
+        info["current_visual_query"] = d["language"]
     if (missed := feedback.stalled_transit(request)) is not None:
         info["stalled_hover_xy_mm"] = missed
     if stops := request["memory"].get("vertical_stops"):
@@ -466,6 +469,9 @@ def select(model, request, plan):
         payload["spatial"] = d["spatial_evidence"]
     if hint := grounding.recovery_hint(request):
         payload["recovery"] = hint
+    if d.get("attempted_subjects"):
+        payload["transfers_attempted_unverified"] = d["attempted_subjects"]
+        payload["current_visual_query"] = d["language"]
     schema = dict(
         type="object",
         additionalProperties=False,

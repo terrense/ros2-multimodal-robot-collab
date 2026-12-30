@@ -162,3 +162,19 @@ A repeat at the same lateral site and wrist angle is withheld. A different
 angle, a shifted site or a higher goal can still be proposed. A moving
 target, changed grip or missing aperture evidence clears the chain. These
 are stop measurements, not a map of obstacle surfaces.
+
+## Reconsidering an object after transfer
+
+On a multi-part instruction, a release with supported prior appearance,
+a measured mid-gap and a completed opening can trigger a new language
+query. The original goal remains visible. A short list of previously
+attempted subjects accompanies the next comparison. This list is not a
+success signal.
+
+Only the optional query pass removes previously attempted noun phrases
+from its input. The language model must return a distinct subject copied
+from the original instruction. The next visual comparison starts with
+fresh references. If the reply is invalid the previous query survives.
+A failed opening, a gap loss or a terminal observation cannot initiate
+a subject change. This covers sequential transfers and does not implement
+a general task-completion detector.

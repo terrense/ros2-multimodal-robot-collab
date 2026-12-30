@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from agent_harness.agent.budgets import TURNS
-from agent_harness.manipulation import episode, grounding, rgb
+from agent_harness.manipulation import episode, focus, grounding, rgb
 from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
@@ -87,6 +87,7 @@ class Session:
         self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
         self.backend = Stream(self.turns, self.model)
         self.observer = None
+        self.focus = focus.TransferFocus(instruction)
         self.arm = Arm(ramped_lift=ramped_lift)
         self.excluded = ExcludedContact()
         self.motion = None
@@ -132,6 +133,18 @@ class Session:
                 execution=self.arm.receipt(),
                 stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
             )
+        if (
+            self.seq < self.turns and self.remaining > 0
+            and isinstance(self.model, LocalModel) and self.model.interface == "metric"
+        ):
+            revised = self.focus.update(data, self.observer.phrases, self.model)
+            if revised:
+                # Rebuild visual references on the current frame. Keep the
+                # sensor history, decoder, controller and original task.
+                self.observer = grounding.Observer(self.engine, revised)
+                self.log("refocus", attempts=len(self.focus.attempts), phrases=revised)
+            if self.focus.attempts:
+                data["attempted_subjects"] = list(self.focus.attempts)
         self.observer.enrich(s, data)
         excluded = self.excluded.mark(s, data)
         avoided = grounding._destination_contacts(data)
@@ -175,6 +188,7 @@ class Session:
             raise RuntimeError("RUA terminated without an action")
         region = self.model.contact_region(self.seq, action) if isinstance(self.model, LocalModel) else None
         self.observer.remember(s, data, action, refined_region=region)
+        self.focus.remember(action, data)
         self.log("dispatch", action=action)
         self.seq += 1
         self.low = mm(s)

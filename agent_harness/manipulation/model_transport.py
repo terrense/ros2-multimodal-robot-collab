@@ -102,11 +102,28 @@ class LocalModel:
         return content
 
     def phrases(self, instruction):
+        from . import focus
+
+        if self.interface != "metric":
+            prompt, text, schema = grounding.language_request(instruction)
+            return grounding.queries(instruction, self.call("language", prompt, text, schema))
+        return self._metric_phrases(focus.first_clause(instruction))
+
+    def reconsider(self, instruction, attempts):
+        from . import focus
+
+        remaining = focus.remaining_text(instruction, attempts)
+        updated = self._metric_phrases(focus.first_clause(remaining))
+        # Removing one span can concatenate unrelated parts of the instruction.
+        for role in ("subject", "destination"):
+            if updated[role] not in instruction.lower():
+                updated[role] = ""
+        return updated
+
+    def _metric_phrases(self, instruction):
         from . import protocol
 
         prompt, text, schema = grounding.language_request(instruction)
-        if self.interface != "metric":
-            return grounding.queries(instruction, self.call("language", prompt, text, schema))
         prompt = (
             'Classify the first physical action in the instruction. Choose "lift" for a pick, '
             'carry or transfer, "pull" for pulling or opening an attached part, "push" for '
@@ -123,7 +140,11 @@ class LocalModel:
         intent = result.pop("operation", "other")
         if intent not in schema["properties"]["operation"]["enum"]:
             raise ValueError("unknown contact intent")
-        return dict(grounding.queries(instruction, json.dumps(result)), intent=intent)
+        query = grounding.queries(instruction, json.dumps(result))
+        if "," in query["destination"] and " and " in query["destination"]:
+            # A sequence of names is not one localizable receiving surface.
+            query["destination"] = ""
+        return dict(query, intent=intent)
 
     def _refine(self, data, result):
         region = contact_proposal.opportunity(data)
