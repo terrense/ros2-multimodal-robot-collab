@@ -72,6 +72,26 @@ def resolve(engine, sensors, data):
     singles = _segments(regions)
     picks = [r for r in singles if r["id"] in similar and r.get("grasp_hypotheses")]
     others = [r for r in singles if r["id"] not in similar]
+    central = relation_info and relation_info[0] == "central"
+    if central:
+        # A central qualifier refers to the work frame, independently of
+        # destination visibility. Compare plausible current subjects even
+        # if a different viewpoint weakened the appearance match.
+        plausible = [
+            (math.hypot(*r["xyz_mm"][:2]) + 2 * (source[exemplar] - source[r["id"]]), r)
+            for r in singles
+            if r.get("grasp_hypotheses")
+            and source.get(r["id"], 0) >= max(190, source[exemplar] - 18)
+            and r["id"] != matches["destination"].get("best_id")
+            and source[r["id"]] >= goal.get(r["id"], 0)
+        ]
+        plausible.sort(key=lambda pair: pair[0])
+        if len(plausible) >= 2 and plausible[1][0] - plausible[0][0] >= 20:
+            winner = plausible[0][1]
+            if math.hypot(*winner["xyz_mm"][:2]) <= winner["width_mm"]:
+                matches["subject"] = _candidate(matches["subject"], winner["id"])
+                data["relation"] = "central"
+                others = [r for r in others if r is not winner]
     surfaces = [r for r in others if r.get("surface") and goal.get(r["id"], 0) >= 190]
     if not surfaces:
         return
@@ -91,7 +111,7 @@ def resolve(engine, sensors, data):
         and (len(surfaces) == 1 or contrast(receiver) - contrast(surfaces[1]) >= 6)
     ):
         matches["destination"] = _candidate(matches["destination"], receiver["id"])
-    if not relation_info or len(picks) < 2:
+    if not relation_info or central or len(picks) < 2:
         return
     op, anchors = relation_info
     if op == "between" and destination not in anchors:
@@ -114,10 +134,7 @@ def resolve(engine, sensors, data):
         costs = []
         for ref in refs:
             a, b = ref["xyz_mm"][:2]
-            if op == "central":
-                # The public work frame is only an estimate of the scene centre.
-                distance = math.hypot(x, y)
-            elif op in {"on", "inside", "on top of"}:
+            if op in {"on", "inside", "on top of"}:
                 distance = math.hypot(x - a, y - b)
                 if distance > 0.5 * ref["width_mm"]:
                     continue

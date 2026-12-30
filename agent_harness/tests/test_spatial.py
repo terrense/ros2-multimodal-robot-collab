@@ -76,6 +76,19 @@ def test_central_qualifier_and_support_need_independent_evidence():
     assert "relation" not in data
 
 
+def test_central_subject_does_not_require_a_visible_receiver():
+    data = frame("from the table center")
+    del data["regions"][2]["surface"]
+    data["regions"].reverse()
+    spatial.resolve(Visual(), {}, data)
+    assert data["matches"]["subject"]["best_id"] == 2
+    assert data["matches"]["destination"]["status"] == "uncertain"
+    data = frame("at the centre")
+    data["regions"][0]["xyz_mm"] = [5, 0, 30]
+    spatial.resolve(Visual(), {}, data)
+    assert "relation" not in data
+
+
 def test_offset_comes_from_grasp_and_requires_a_new_matching_surface():
     data = frame("near the lamp, please")
     ref = dict(data["regions"][2])

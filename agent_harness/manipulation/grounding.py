@@ -426,6 +426,35 @@ def visual_option(request, choices):
     return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
 
+def pick_contrast(data, names, branches):
+    """Expose a conflict between a weak pinch and a different visible subject.
+
+    Geometry cannot establish identity. Never use it to break a semantic tie,
+    remove an action or replace the model's selection.
+    """
+    matches = data.get("matches", {})
+    match = matches.get("subject", {})
+    key = match.get("best_id")
+    if (
+        match.get("status") != "candidate" or key is None
+        or key == matches.get("destination", {}).get("best_id")
+        or data.get("carried")
+    ):
+        return None
+    supported, conflicts = [], []
+    for name, branch in zip(names, branches, strict=True):
+        if branch["action"]["skill"] != "grasp":
+            continue
+        same = name == "contact_refined" or name.endswith("_" + str(key))
+        if same and branch["score"] >= 0:
+            supported.append(name)
+        elif not same and branch["score"] <= -2 and name.rsplit("_", 1)[-1].isdigit():
+            conflicts.append(name)
+    if supported and conflicts:
+        return dict(subject_region=key, plausible_picks=supported, weak_alternatives=conflicts)
+    return None
+
+
 def prepare(stage, request, *, refined=None):
     choices, evidence = menu(request)
     data = request["view"]["data"]
@@ -461,7 +490,7 @@ def prepare(stage, request, *, refined=None):
             context["spatial_match"] = dict(
                 relation=data["relation"],
                 subject=data["matches"]["subject"]["best_id"],
-                destination=data["matches"]["destination"]["best_id"],
+                destination=data["matches"]["destination"].get("best_id"),
             )
         if data.get("aligned_destination"):
             context["observed_placement_candidate"] = "release_" + str(data["aligned_destination"])
@@ -492,6 +521,10 @@ def prepare(stage, request, *, refined=None):
                 dict(name=n, geometry=b["score"], cost=b["duration_steps"], note=b["outcome"])
                 for b, n in zip(alts, names, strict=True)
             ]
+            if "memory" in request:
+                contrast = pick_contrast(data, names, alts)
+                if contrast:
+                    context["pick_comparison"] = contrast
     else:
         names = list(choices)
     context["shapes_by_id"] = {str(r["id"]): r["kind"] for r in data["regions"]}
@@ -508,6 +541,11 @@ def prepare(stage, request, *, refined=None):
             " Evaluate the visual candidate alongside the other choices. Geometry scores "
             "do not measure identity. Choose for the named object and the observed load."
         )
+        if "pick_comparison" in context:
+            system += (
+                " Weak alternatives target a different region AND have poor grasp geometry. "
+                "Prefer a plausible pick on the subject unless stronger evidence contradicts it."
+            )
     if stage == "proposal":
         system += " Propose two different actions to accomplish the goal now. Use the visual matches if relevant."
         schema = {

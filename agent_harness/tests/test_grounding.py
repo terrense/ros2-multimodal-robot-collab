@@ -287,3 +287,27 @@ def test_unconfirmed_identity_never_enters_positive_memory(status):
     e = recovery.prepare([dict(frame=x, action=act, options=[act])], y)
     assert e["suspect"] and not e["evidence"][0]["hold_supported"]
     assert not e["accepted"]
+
+
+def test_comparison_needs_agreement_of_two_independent_signals():
+    from agent_harness.manipulation.grounding import pick_contrast
+
+    data = {"matches": {"subject": {"best_id": 2, "status": "candidate"}}}
+    names = ["grasp_12", "move_x+", "rim_alt1_2"]
+    branches = [
+        {"action": {"skill": skill}, "score": score}
+        for skill, score in [("grasp", -2), ("move", 0), ("grasp", 0)]
+    ]
+    assert pick_contrast(data, names, branches) == dict(
+        subject_region=2, plausible_picks=["rim_alt1_2"], weak_alternatives=["grasp_12"]
+    )
+    names[2] = "contact_refined"
+    assert pick_contrast(data, names, branches)["plausible_picks"] == ["contact_refined"]
+    branches[0]["score"] = -1
+    assert pick_contrast(data, names, branches) is None
+    branches[0]["score"] = -2
+    data["matches"]["subject"]["status"] = "uncertain"
+    assert pick_contrast(data, names, branches) is None
+    data["matches"]["subject"]["status"] = "candidate"
+    data["matches"]["destination"] = {"best_id": 2}
+    assert pick_contrast(data, names, branches) is None
