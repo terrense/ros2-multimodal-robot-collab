@@ -87,6 +87,7 @@ class Semantic:
         self.root = Path(root) if root is not None else None
         self._image = self._language = self._tok = None
         self._key = self._embeddings = None
+        self._region_ids = None
         self._phrases = {}
 
     def _load(self):
@@ -161,6 +162,7 @@ class Semantic:
         if key != self._key:
             self._embeddings = _unit(np.mean([self._encode(group) for group in crops], axis=0))
             self._key = key
+        self._region_ids = tuple(r["id"] for r in regions)
         scores = self._embeddings @ self._text(phrase.strip())
         ranking = sorted(
             [
@@ -180,7 +182,7 @@ class Semantic:
 
     def lookalikes(self, regions, exemplar):
         """Compare only crops in the just-ranked observation."""
-        if self._embeddings is None or len(self._embeddings) != len(regions):
+        if self._embeddings is None or self._region_ids != tuple(r["id"] for r in regions):
             return set()
         index = next(i for i, r in enumerate(regions) if r["id"] == exemplar)
         similarities = self._embeddings @ self._embeddings[index]
@@ -189,6 +191,55 @@ class Semantic:
             r["id"] for r, score in zip(regions, similarities, strict=True)
             if score >= 0.94 and 0.8 * width <= r["width_mm"] <= 1.25 * width
         }
+
+    def instance_family(self, regions, singles, scores):
+        """Find repeated instances without assuming the strongest text match is one.
+
+        Exclude duplicate outlines *before* comparing pairs. Membership needs
+        direct visual support from both endpoints, never a chain of weak links.
+        No extra encoder pass or long-lived object ID is needed.
+        """
+        if (not scores or self._embeddings is None
+                or self._region_ids != tuple(r["id"] for r in regions)):
+            return set()
+        peak = max(scores.values())
+        by_id = {
+            r["id"]: r for r in singles
+            if scores.get(r["id"], 0) >= max(190, peak - 32) and r["width_mm"] > 0
+        }
+        indices = {key: i for i, key in enumerate(self._region_ids)}
+        similarities = self._embeddings @ self._embeddings.T
+
+        def agreement(a, b):
+            x, y = by_id[a], by_id[b]
+            ratio = min(x["width_mm"], y["width_mm"]) / max(x["width_mm"], y["width_mm"])
+            if ratio < 0.80:
+                return 0
+            return round(1000 * float(similarities[indices[a], indices[b]]) - 80 * (1 - ratio))
+
+        pairs = []
+        for a, x in by_id.items():
+            for b, y in by_id.items():
+                if b <= a or max(scores[a], scores[b]) < peak - 16:
+                    continue
+                if np.linalg.norm(np.subtract(x["xyz_mm"][:2], y["xyz_mm"][:2])) < 0.6 * min(
+                    x["width_mm"], y["width_mm"]
+                ):
+                    continue
+                similarity = agreement(a, b)
+                if similarity >= 925:
+                    pairs.append((similarity - (peak - max(scores[a], scores[b])), a, b))
+        if not pairs:
+            return set()
+        pairs.sort(reverse=True)
+        best, a, b = pairs[0]
+        group = {a, b}
+        for key in by_id.keys() - group:
+            if min(agreement(a, key), agreement(b, key)) >= 925:
+                group.add(key)
+        if any(best - score < 10 and group.isdisjoint({x, y}) for score, x, y in pairs[1:]):
+            return set()
+        return group
 
     def verify(self, before, after, region, phrase=""):
         """Test whether the observed load resembles the selected pre-pick crop.

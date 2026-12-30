@@ -168,6 +168,21 @@ def test_loaded_transit_brakes_only_on_approach_without_accepting_an_overshoot()
     assert arm.receipt()["status"] == "reached"
 
 
+def test_thin_load_limits_lateral_motion_but_never_credits_a_lost_grip():
+    arm = Arm()
+    arm.grip = 1
+    action = dict(skill="move", args=dict(x=110, y=48, z=0))
+    stream = arm.execute(sample(8), action, remaining=50)
+    assert np.linalg.norm(next(stream)[:2]) == pytest.approx(0.14)
+    assert np.linalg.norm(stream.send(sample(8, (0.004, 0, 0.225)))[:2]) == pytest.approx(0.268)
+    assert np.linalg.norm(stream.send(sample(7, (0.008, 0, 0.225)))[:2]) == pytest.approx(0.18)
+    with pytest.raises(StopIteration):
+        stream.send(sample(5, (0.012, 0, 0.225)))
+    assert arm.receipt()["thin_load_brakes"] == 3
+    assert arm.receipt()["transport_gap_lost"]
+    assert arm.receipt()["status"] == "empty_closure"
+
+
 def test_final_descent_damps_overshoot_and_still_demands_two_in_tolerance_samples():
     arm = Arm()
     arm._budget = 20

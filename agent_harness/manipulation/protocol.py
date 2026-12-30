@@ -2,12 +2,13 @@
 
 import json
 
-SKILLS = ("close", "grasp", "move", "open", "release", "wait")
+SKILLS = ("close", "grasp", "move", "open", "release", "wait", "turn")
 PIXEL = {"u": (0, 999), "v": (0, 999), "height": (0, 260)}
 BOUNDS = {
     "close": {},
     "open": {},
     "wait": {"steps": (1, 20)},
+    "turn": {"dyaw": (-30, 30)},
     "grasp": {**PIXEL, "yaw": (-90, 90)},
     "release": {**PIXEL, "clearance": (30, 300)},
     "move": {"x": (-350, 350), "y": (-350, 350), "z": (-300, 300)},
@@ -48,4 +49,6 @@ def interpret(raw):
     for k, (lo, hi) in BOUNDS[skill].items():
         if type(args[k]) is not int or not lo <= args[k] <= hi:
             raise ValueError("invalid argument")
+    if skill == "turn" and abs(args["dyaw"]) < 5:
+        raise ValueError("turn below angular resolution")
     return {"skill": skill, "args": args}

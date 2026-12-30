@@ -81,7 +81,9 @@ class Session:
         self.path = Path(directory or os.environ["RUA_RUN_DIR"]) / uuid.uuid4().hex
         self.path.mkdir(parents=True)
         self._log_lock = threading.Lock()
-        self.model = model or LocalModel(self.log, usage)
+        self.model = model or LocalModel(
+            self.log, usage, interface=os.getenv("RUA_CONTROL_INTERFACE", "metric")
+        )
         self.engine = engine if engine is not None else Semantic(os.environ["RUA_CLIP_DIR"])
         self.backend = Stream(self.turns, self.model)
         self.observer = None
@@ -121,6 +123,7 @@ class Session:
             instruction=self.instruction,
             depth_available=s.get("depth_m") is not None,
             xyz_mm=mm(s),
+            wrist_yaw=Arm.measured_yaw(s),
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
         )
@@ -134,6 +137,7 @@ class Session:
         avoided = grounding._destination_contacts(data)
         self.log(
             "observe",
+            spatial_evidence=data.get("spatial_evidence"),
             regions=len(data["regions"]),
             depth_available=s.get("depth_m") is not None,
             depth_contacts=sum("depth_contact" in r for r in data["regions"]),

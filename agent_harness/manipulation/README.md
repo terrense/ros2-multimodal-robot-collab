@@ -71,3 +71,59 @@ To verify already installed assets without fetching files, run
 `python -B -m agent_harness.scripts.inspect_station --profile floor --weights D:/RUA/models/vision`.
 Use Semantic.rank for actual candidate scores. See [validation](../../docs/HARNESS_PROGRESS.md)
 for the distinction between replay, simulation and offline regression tests.
+
+## Metric proposals in live sessions
+
+A live `Session` uses `RUA_CONTROL_INTERFACE=metric` by default. Set it to
+`menu` to compare against the earlier transport on the same controller.
+Direct construction of `LocalModel` keeps the prior menu default for
+reproducible clients. Record the controller revision separately.
+
+1. The vision pass ranks public crops, separates overlapping outlines and
+   compares repeated instances against independently localized reference
+   objects. An unresolved spatial qualifier produces an uncertain match.
+   The language model still sees the raw rankings and spatial evidence.
+2. The planner receives the calibrated workspace in millimetres, hand
+   state, recent failure stages, remaining budget and frame-local anchors.
+   It can propose an off-axis translation or change an RGB grasp's
+   position, height and yaw. The compiler checks numeric types, jaw and
+   workspace margins, ambiguous image support and budget. Depth-tracked
+   contacts remain tied to measured geometry. Unverified placement at
+   startup cannot be justified by aperture alone.
+3. The same-frame comparison includes two or three physical alternatives.
+   The model sees their geometry and predicted outcomes without their
+   source labels. A changed observation or altered proposal invalidates
+   the comparison. Two invalid metric replies lead to an explicit
+   `tool_fallback` event. Use `tool_selection.novel` to distinguish an
+   executed alternative from one that was only proposed.
+4. During a loaded move the controller brakes thin grasps, checks closure
+   every tick and grants extra time only after sustained progress toward
+   the target. A partial depth patch may update an already moving track
+   for a limited interval. Ambiguity, finger obstruction and stale tracks
+   retain their vetoes. A motion receipt alone cannot establish success.
+
+The action vocabulary is still bounded. There is no arbitrary code
+execution, free-form robot driver, or open-loop playback of a model plan.
+The host performs the physical checks before emitting one command.
+
+For a sparse offline measurement replay, run
+`python -m agent_harness.scripts.replay_public_contacts CAPTURE_DIRECTORY`.
+Use only recorded public RGB-D packets with their original calibration.
+The replay separates natural misses from induced occlusions and compares
+against the unperturbed detector, which is a reference measurement without
+ground truth. See the [source review](../../docs/SYSTEM1_SOURCES.md).
+
+### Incremental wrist rotation
+
+A subsequent interface revision adds `turn`. It accepts a signed, nonzero
+work-frame yaw increment from 5 to 30 degrees with zero translation. The
+controller uses measured wrist yaw at dispatch, holds the current position
+and jaw command, and checks two consecutive in-tolerance samples. It blocks
+turns below 75 mm, near horizontal limits, on a thin pinch, or outside the
+downward orientation tolerance. This is not arbitrary-axis dexterous control.
+A blocked turn clears the unmet rotation target. The next action must use a
+fresh observation.
+
+The second proposal attempt narrows its argument schema after incompatible
+offsets, with an independent parser and controller recheck. Existing
+measurements at revision `3dd894d` predate these two changes.

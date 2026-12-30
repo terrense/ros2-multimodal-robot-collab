@@ -5,6 +5,41 @@ from math import ceil, cos, dist, radians, sin
 from . import rig
 
 
+def stalled_transit(request):
+    """Return a stationary, missed hover target for the next decision only."""
+    data = request["view"]["data"]
+    last = data.get("execution") or {}
+    history = request.get("history")
+    if (
+        not history or last.get("skill") != "grasp"
+        or last.get("stage") != "transit" or last.get("status") != "blocked"
+        or last.get("grip_changed") or last.get("track_start_tick") is not None
+        # A hand silhouette may overlap the fingers even at full aperture.
+        # It cannot cancel this veto on a repeated reach. Keep the separate
+        # load guards in charge of any change to the gripper setpoint.
+        or data["opening_mm"] < 70
+    ):
+        return None
+    start = history[-1].get("before", {}).get("xyz_mm")
+    goal = last.get("target_mm")
+    here = data["xyz_mm"]
+    if not start or not goal or dist(start, here) > 5 or dist(here[:2], goal[:2]) < 20:
+        return None
+    return goal[:2]
+
+
+def repeats_stall(request, action):
+    """A wrist-angle change alone does not change the horizontal approach."""
+    if action["skill"] != "grasp":
+        return False
+    goal = stalled_transit(request)
+    if goal is None:
+        return False
+    a = action["args"]
+    point = rig.locate_mm(a["u"], a["v"], a["height"])
+    return dist(point[:2], goal) <= 12
+
+
 def finger_margin(args):
     """Minimum projected clearance from either open finger to an XY limit."""
     xyz = rig.locate_mm(args["u"], args["v"], args["height"])
@@ -41,6 +76,12 @@ def narrow_stop(data):
 def outside(data, act):
     """Keep a grasp's XY acceptance disk inside the workspace before proposing it."""
     skill, a = act["skill"], act["args"]
+    if skill == "turn":
+        x, y, z = data["xyz_mm"]
+        return not (
+            max(75, rig.LIMITS[2][0]) <= z <= rig.LIMITS[2][1]
+            and all(lo + 56 <= p <= hi - 56 for p, (lo, hi) in zip((x, y), rig.LIMITS[:2], strict=True))
+        )
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
     elif skill in ("grasp", "release"):
@@ -86,6 +127,8 @@ def lower_bound(data, act):
     skill, args = act["skill"], act["args"]
     if skill == "wait":
         return args["steps"]
+    if skill == "turn":
+        return 3 + ceil(abs(args["dyaw"]) / 10)
     if skill in ("open", "close"):
         return 12
     if skill == "move":
@@ -122,6 +165,9 @@ def explain(request):
     )
     if any(m.get("correction_mm", [])):
         report["hover_adjustment_mm"] = m["correction_mm"]
+    if m.get("lift_brake_steps"):
+        report["lift_brake_steps"] = m["lift_brake_steps"]
+        report["lift_brake_at_mm"] = m["lift_brake_at_mm"]
     if m.get("transport_gap_lost"):
         report["load_signal_lost"] = True
         if narrow_stop(d):

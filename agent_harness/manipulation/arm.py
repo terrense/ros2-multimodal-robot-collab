@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from . import rig
+from . import feedback, rig
 from .tracking import OpeningTracker
 from .vision import locate
 
@@ -50,8 +50,18 @@ class Arm:
         ref = Rotation.from_euler("z", self.yaw, degrees=True) * Rotation.from_quat([1, 0, 0, 0])
         return (ref * Rotation.from_quat(s["quat"]).inv()).as_rotvec()
 
+    @staticmethod
+    def measured_yaw(s):
+        """Work-frame yaw is meaningful only near the calibrated downward pose."""
+        matrix = Rotation.from_quat(s["quat"]).as_matrix()
+        if matrix[2, 2] > -np.cos(0.055):
+            return None
+        return round(float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0]))))
+
     def _read(self, s):
         actual = _millimetres(s["pos"])
+        if self._report.get("stage") == "turn":
+            self._report["measured_yaw"] = self.measured_yaw(s)
         self._report.update(
             actual_mm=actual,
             error_mm=[x - y for x, y in zip(self._report["target_mm"], actual, strict=True)],
@@ -86,6 +96,9 @@ class Arm:
             self._check_label(s)
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
+            for field in ("recovered", "rejected_obstacle"):
+                if count := getattr(self._track, field, 0):
+                    self._report["track_" + field] = count
             if self._track.ambiguous:
                 self._report["track_ambiguous"] = True
                 raise _Stop("blocked")
@@ -131,7 +144,10 @@ class Arm:
         # Only arm the guard for a free move when closure was commanded and
         # the *starting* aperture is consistent with retaining something.
         gap = self._report["opening_mm"]
-        loaded_move = stage == "move" and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        initial_gap = gap
+        loaded_move = (
+            stage in {"move", "turn"} and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        )
         placing = self._report["skill"] == "release" or loaded_move
         if loaded_move:
             self._report["guarded_move"] = True
@@ -143,12 +159,17 @@ class Arm:
         if lifting:
             start_z = last_z = float(s["pos"][2])
             rising = 0
+            recent_gaps = []
+            brake = 0
+            intentional_hold = False
+            held_samples = 0
             # Sample zero is closure. The next entries are measured replies.
             self._report["lift_z_gap_mm"] = []
             self._report["ramped_lift"] = self.ramped_lift
         # Rate-limited joints may need longer on a tall approach. Permit one
         # bounded extension only while fresh samples show actual progress.
         cap = limit
+        residuals = []
         for n in range(2 * limit + 1):
             if follow is None and stage == "transit" and self._track is not None:
                 # Once the selected patch has a reliable velocity, stop
@@ -208,6 +229,23 @@ class Arm:
                 if not self.EMPTY_MM < gap < self.OPEN_MM:
                     self._report["transport_gap_lost"] = True
                     raise _Stop("empty_closure" if gap <= self.EMPTY_MM else "close_unconfirmed")
+            if lifting:
+                # A rapidly shrinking aperture *inside* the admissible range
+                # can precede an empty close. Use a short window so that slow
+                # compression or a one-mm quantisation step cannot latch it.
+                # Maintain finger effort, remeasure, then resume in two steps.
+                # This is not a grasp classifier. Keep the ordinary stall,
+                # empty-close, progress and skill budget checks in force.
+                recent_gaps.append(gap)
+                recent_gaps = recent_gaps[-3:]
+                drop = max(recent_gaps) - gap
+                if drop >= max(3, (initial_gap + 11) // 12) and gap < recent_gaps[-2]:
+                    brake = 4
+                    self._report.setdefault(
+                        "lift_brake_at_mm", [self._report["actual_mm"][2], gap]
+                    )
+                if brake:
+                    stable = 0
             dp = goal - s["pos"]
             dr = self._orientation_error(s)
             angle = float(np.linalg.norm(dr))
@@ -227,8 +265,16 @@ class Arm:
             # Account for a turn in place as progress. A stationary or oscillating
             # pose outside tolerance cannot be converted into a completed phase.
             distance = float(np.linalg.norm(dp)) + 0.05 * angle
+            residuals.append(distance)
             if distance < best - 0.001:
                 best, stale = distance, 0
+            elif lifting and intentional_hold and held_samples < 8:
+                # The preceding translation and rotation request was zero.
+                # A stationary reply is expected. Do not purchase unlimited
+                # stall grace or reset any genuine previous failed advances.
+                # The lift cap, global budget and gap guards count every tick.
+                held_samples += 1
+                self._report["lift_hold_samples"] = held_samples
             else:
                 stale += 1
             # After overshoot the best-ever sample can be a single pass
@@ -249,10 +295,26 @@ class Arm:
                 self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
             if n == cap:
                 approaching = stage == "transit" and distance <= 0.030
-                extend = approaching or stage == "descend" or (lifting and rising >= 3)
+                # A rate-limited arm carrying a load can still be far from
+                # its receiver. Estimate time to settle from six measured
+                # ticks. A static hand, retreat, or shrinking grip cannot
+                # purchase more travel. Keep the downstream step reserve.
+                extra = 0
+                if (
+                    placing and stage == "transit" and cap == limit
+                    and len(residuals) >= 7 and closing >= 6
+                    and initial_gap - self._report["min_gap_mm"] <= 2
+                    and 0.030 < distance <= 0.090
+                ):
+                    speed = (residuals[-7] - distance) / 6
+                    eta = int(np.ceil(distance / speed)) + 5
+                    if eta <= min(limit, 30, self._left() - reserve):
+                        extra = eta
+                        self._report["transit_eta_steps"] = eta
+                extend = extra or approaching or stage == "descend" or (lifting and rising >= 3)
                 if not extend or cap != limit or closing < 3:
                     raise _Stop("timeout")
-                cap += min(limit, 12) if approaching else limit
+                cap += extra or (min(limit, 12) if approaching else limit)
                 self._report["extended_" + ("descent" if stage == "descend" else stage)] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36
@@ -276,6 +338,18 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
+            if placing and stage in {"transit", "move"} and min(initial_gap, gap) <= 12:
+                # A thin pinch has little measurable margin before the
+                # empty threshold. Bound lateral acceleration by *observed*
+                # arm travel and brake again if the pads are converging.
+                speed = float(np.linalg.norm(travel[:2]))
+                ceiling = min(0.55, 0.14 + 32 * speed)
+                if gap < initial_gap:
+                    ceiling = min(ceiling, 0.18)
+                lateral = float(np.linalg.norm(cmd[:2]))
+                if lateral > ceiling:
+                    cmd[:2] *= ceiling / lateral
+                    self._report["thin_load_brakes"] = self._report.get("thin_load_brakes", 0) + 1
             if lifting and self.ramped_lift:
                 # Bound translation by measured rise, so delayed observations
                 # cannot accelerate the launch. On a 50 mm OSC scale, request
@@ -285,6 +359,14 @@ class Arm:
                 norm = np.linalg.norm(cmd[:3])
                 if norm > ceiling:
                     cmd[:3] *= ceiling / norm
+            intentional_hold = lifting and brake >= 3
+            if lifting and brake:
+                ceiling = (0.35, 0.15, 0.0, 0.0)[brake - 1]
+                norm = np.linalg.norm(cmd[:6])
+                if norm > ceiling:
+                    cmd[:6] *= ceiling / norm
+                brake -= 1
+                self._report["lift_brake_steps"] = self._report.get("lift_brake_steps", 0) + 1
             s = yield from self._send(cmd)
 
     def keep(self, s, n, *, grip=None):
@@ -357,6 +439,24 @@ class Arm:
             else:
                 yield from self._jaw(s, name == "close", n)
             return
+        if name == "turn":
+            current = self.measured_yaw(s)
+            delta = a["dyaw"]
+            if (current is None or type(delta) is not int or not 5 <= abs(delta) <= 30
+                    or self.EMPTY_MM < self._report["opening_mm"] <= 12
+                    or feedback.outside({"xyz_mm": _millimetres(start)}, {"skill": name, "args": a})):
+                raise _Stop("blocked")
+            self._require(3 + int(np.ceil(abs(delta) / 10)))
+            self.yaw = (current + delta + 180) % 360 - 180
+            self._report.update(target_yaw=self.yaw, start_yaw=current)
+            try:
+                yield from self.target(s, start.copy(), stage="turn", limit=24, grip=0)
+            except _Stop:
+                # A following translation must not retry a blocked rotation.
+                measured = self._report.get("measured_yaw")
+                self.yaw = current if measured is None else measured
+                raise
+            return
         if name == "move":
             goal = start + np.array([a[k] for k in "xyz"]) / 1000
             self._report["estimated_steps"] = self._travel_steps(start, goal)
@@ -399,7 +499,7 @@ class Arm:
         if grasp:
             self.yaw = a["yaw"]
             if s.get("depth_m") is not None:
-                from .depth import ContactTrack
+                from .tracking import MovingContactTrack as ContactTrack
 
                 self._track = ContactTrack.start(s, a)
                 if self._track is not None and self._track.obstructed:

@@ -1,0 +1,437 @@
+"""Observation-bound tool proposals for the live language model.
+
+The model may describe a new contact or camera displacement in millimetres.
+The normal motion interface, load checks and counterfactual replay stay in charge.
+"""
+
+import json
+import math
+from dataclasses import dataclass
+
+from . import compact, contact_proposal, feedback, grounding, protocol, rig
+
+
+def _xyz(args):
+    return rig.locate_mm(args["u"], args["v"], args["height"])
+
+
+def _site(action):
+    return _xyz(action["args"]) if action["skill"] in {"grasp", "release"} else None
+
+
+def _match(data, role):
+    match = data.get("matches", {}).get(role, {})
+    return match.get("best_id") if match.get("status") == "candidate" else None
+
+
+def _id(key):
+    suffix = key.rsplit("_", 1)[-1]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _retry_distance(data, action):
+    m = data.get("execution") or {}
+    target = m.get("target_mm")
+    if (
+        action["skill"] == "grasp"
+        and m.get("stage") in {"descend", "close", "lift"}
+        and m.get("skill") == "grasp"
+        and m["status"] != "reached"
+        and target
+    ):
+        return round(math.dist(target[:2], _site(action)[:2]))
+    return None
+
+
+def _rank(data, key, action):
+    skill = action["skill"]
+    if key in {"enter_workspace", "observe"}:
+        return 150
+    region = next((r for r in data["regions"] if r["id"] == _id(key)), None)
+    held = compact.hold_state(data) != "unconfirmed"
+    if skill == "release":
+        return (90 if held else -20) + 40 * (_id(key) == _match(data, "destination"))
+    if skill == "grasp":
+        if not region:
+            return 20
+        score = 40
+        if region["id"] == _match(data, "subject"):
+            score += 35
+        if region.get("depth_contact") == action["args"]:
+            score += 44
+        score -= 24 * (region["id"] == _match(data, "destination"))
+        distance = _retry_distance(data, action)
+        score -= 32 * (distance is not None and distance <= 10)
+        score -= 25 * (feedback.finger_margin(action["args"]) < 0)
+        return score
+    return {"move": 6, "wait": 3, "open": 1}.get(skill, 0)
+
+
+def _description(action, region):
+    point = _site(action)
+    info = {"skill": action["skill"]}
+    if point is None:
+        info.update(action["args"])
+    else:
+        info.update(region=region, xyz_mm=point)
+        for field in ("yaw", "clearance"):
+            if field in action["args"]:
+                info[field] = action["args"][field]
+    return info
+
+
+@dataclass
+class Plan:
+    view: dict
+    options: list
+    ids: list
+    origin: str
+
+
+def _schema(names):
+    fields = {
+        "tool": {"type": "string", "enum": names},
+        "dx": {"type": "integer", "minimum": -100, "maximum": 100},
+        "dy": {"type": "integer", "minimum": -100, "maximum": 100},
+        "dz": {"type": "integer", "minimum": -60, "maximum": 60},
+        "dyaw": {"type": "integer", "minimum": -90, "maximum": 90},
+    }
+    return {
+        "type": "object",
+        "required": list(fields),
+        "properties": fields,
+        "additionalProperties": False,
+    }
+
+
+def _anchors(request):
+    d = request["view"]["data"]
+    allowed = grounding.actions(request)
+    ordered = sorted(allowed.items(), key=lambda pair: -_rank(d, *pair))
+    anchors = {}
+    for key, action in ordered:
+        region = _id(key)
+        if action["skill"] == "grasp":
+            name = f"pick_{region}" if region is not None else "pick_previous"
+        elif action["skill"] == "release":
+            name = f"place_{region}"
+        else:
+            name = key
+        anchors.setdefault(name, (region, action))
+    if any(a["skill"] == "move" for a in allowed.values()) and "enter_workspace" not in anchors:
+        anchors["translate"] = (None, {"skill": "move", "args": dict(x=0, y=0, z=0)})
+        turn = {"skill": "turn", "args": {"dyaw": 0}}
+        if (
+            d.get("wrist_yaw") is not None
+            and not feedback.outside(d, turn)
+            and d["remaining"] >= 6
+            and not 5 < d["opening_mm"] <= 12
+            and compact.hold_state(d) != "uncertain"
+        ):
+            anchors["turn"] = (None, turn)
+    return anchors, ordered
+
+
+def context(request, anchors):
+    d = request["view"]["data"]
+    old = d.get("execution") or {}
+    info = {
+        "instruction": d["instruction"],
+        "frame": request["view"]["seq"],
+        "hand_mm": d["xyz_mm"],
+        "gap_mm": d["opening_mm"],
+        "wrist_yaw": d.get("wrist_yaw"),
+        "workspace_limits_mm": rig.LIMITS,
+        "depth": bool(d.get("depth_available")),
+        "load": compact.hold_state(d),
+        "remaining": d["remaining"],
+        "subject_hint": _match(d, "subject"),
+        "receiver_hint": _match(d, "destination"),
+        "ranking": {
+            k: [[e["id"], e["score_milli"]] for e in m["ranking"][:4]]
+            for k, m in d.get("matches", {}).items()
+            if m.get("ranking")
+        },
+        "regions_id_xyz_width_kind": [
+            [r["id"], r["xyz_mm"], r["width_mm"], r["kind"]] for r in d["regions"]
+        ],
+        "anchors": {
+            k: _description(a, region)
+            for k, (region, a) in anchors.items()
+            if a["skill"] in {"grasp", "release"} or k == "enter_workspace"
+        },
+        "tools": list(anchors),
+    }
+    if d.get("spatial_evidence"):
+        info["spatial"] = d["spatial_evidence"]
+    if (missed := feedback.stalled_transit(request)) is not None:
+        info["stalled_hover_xy_mm"] = missed
+    if old:
+        info["execution"] = {
+            k: old[k]
+            for k in (
+                "skill",
+                "stage",
+                "status",
+                "target_mm",
+                "error_mm",
+                "label_conflict",
+                "finger_obstacle",
+            )
+            if k in old
+        }
+        info["failure_memory"] = [f["suspect"] for f in request["memory"]["failures"][-3:]]
+    return info
+
+
+def compile_tool(request, anchors, reply):
+    fields = _schema(list(anchors))["properties"]
+    obj = protocol.parse(reply)
+    if not isinstance(obj, dict) or set(obj) != set(fields) or not isinstance(obj["tool"], str):
+        raise ValueError("invalid tool arguments")
+    for name in ("dx", "dy", "dz", "dyaw"):
+        value = obj[name]
+        if (
+            type(value) is not int
+            or not fields[name]["minimum"] <= value <= fields[name]["maximum"]
+        ):
+            raise ValueError("offset out of range")
+    name = obj["tool"]
+    if name not in anchors:
+        raise ValueError("unknown anchor")
+    region, base = anchors[name]
+    dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
+    if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
+        if feedback.repeats_stall(request, base):
+            raise ValueError("same stalled approach")
+        return region, base
+    d = request["view"]["data"]
+    if name == "turn":
+        if dx or dy or dz or not 5 <= abs(turn) <= 30:
+            raise ValueError("turn needs zero translation and 5 to 30 degrees in either direction")
+        action = {"skill": "turn", "args": {"dyaw": turn}}
+    elif name == "translate":
+        if turn or not 4 <= math.hypot(dx, dy, dz) <= 110:
+            raise ValueError("translation needs 4 to 110 mm and zero yaw")
+        if dz < 0 and d["xyz_mm"][2] + dz < 35:
+            raise ValueError("insufficient clearance for free translation")
+        action = {"skill": "move", "args": dict(x=dx, y=dy, z=dz)}
+        if any(
+            math.dist(
+                [v + w for v, w in zip(d["xyz_mm"], (dx, dy, dz), strict=True)],
+                h["before"]["xyz_mm"],
+            )
+            < 8
+            for h in request["history"][-2:]
+        ):
+            raise ValueError("visited endpoint")
+    elif base["skill"] == "grasp" and region is not None and not d.get("depth_available"):
+        from .recovery import _region
+        from .vision import project
+
+        r = next(r for r in d["regions"] if r["id"] == region)
+        if (
+            r.get("label_conflict")
+            or r.get("finger_obstacle")
+            or r.get("depth_contact")
+            or region == _match(d, "destination")
+            or compact.hold_state(d) != "unconfirmed"
+            or d.get("carried")
+            or math.hypot(dx, dy) > min(65, r["width_mm"] / 2)
+            or not -12 <= dz <= 18
+        ):
+            raise ValueError("unsafe offset or unmatched role")
+        x, y, z = _site(base)
+        z += dz
+        if not 21 <= z <= 260:
+            raise ValueError("pinch height")
+        u, v = project(((x + dx) / 1000, (y + dy) / 1000, z / 1000), 999)
+        args = dict(u=u, v=v, height=z, yaw=(base["args"]["yaw"] + turn + 90) % 180 - 90)
+        action = {"skill": "grasp", "args": args}
+        nearest, count = _region(d, args)
+        if nearest is not r or count != 1 or feedback.finger_margin(args) < 0:
+            raise ValueError("ambiguous contact or finger clearance")
+        distance = _retry_distance(d, action)
+        if distance is not None and distance <= rig.XY_TOL_MM:
+            raise ValueError("same blocked contact")
+        if r.get("grasp_mode") and contact_proposal.rim(r):
+            center = rig.locate_mm(r["u"], r["v"], z)
+            radius = math.dist(center[:2], _site(action)[:2])
+            if not 0.28 <= radius / r["width_mm"] <= 0.55:
+                raise ValueError("outside observed rim")
+    else:
+        raise ValueError("this tool requires zero offsets")
+    action = protocol.interpret(json.dumps(action))
+    if feedback.outside(d, action) or feedback.lower_bound(d, action) > d["remaining"]:
+        raise ValueError("workspace or command budget")
+    if feedback.repeats_stall(request, action):
+        raise ValueError("same stalled approach")
+    if compact.suppress(action, d, request["memory"]["failures"]):
+        raise ValueError("recently failed")
+    return region, action
+
+
+def propose(model, request):
+    anchors, ordered = _anchors(request)
+    prompt = (
+        "Use the current robot tools. Choose an anchor and integer offsets in work-frame mm, "
+        "dyaw in degrees. Default offsets are zero. translate needs a nonzero vector "
+        "of 4-110 mm with zero yaw. Positive z is up. "
+        "For an RGB pick, alter the grasp point if needed. Other tools need zeros. "
+        "Pick the requested subject. After a supported lift, place at the receiver. "
+        "Do not retry a blocked pose. A visual hint can be wrong."
+    )
+    info = context(request, anchors)
+    if "stalled_hover_xy_mm" in info:
+        prompt += (
+            " The arm stalled before descent. Change approach position, for example by a "
+            "short lateral translation. Rotating the grasp alone repeats the blocked path."
+        )
+    if "turn" in anchors:
+        prompt += " turn rotates in place by signed dyaw of 5 to 30 degrees. Set dx,dy,dz to zero."
+    if request["view"]["data"].get("depth_available"):
+        prompt += " Depth-tracked picks require zero offsets."
+    schema = _schema(list(anchors))
+    for attempt in range(2):
+        raw = model.call("proposal", prompt, info, schema)
+        try:
+            rid, first = compile_tool(request, anchors, raw)
+            break
+        except ValueError as exc:
+            model.log("tool_rejected", reason=str(exc)[:70])
+            if attempt:
+                return None
+            info["revise"] = str(exc)[:70]
+            schema = retry_schema(anchors, raw, request["view"]["data"])
+    options, ids = [first], [rid]
+    origin = "anchor" if any(a == first for _, a in ordered) else "metric"
+    d = request["view"]["data"]
+    # Keep the autonomous contact mechanism available even with no pick slot.
+    region = contact_proposal.opportunity(request)
+    if region and origin == "anchor" and model.refine_enabled:
+        raw = model.call("contact", *contact_proposal.describe(request, region))
+        try:
+            extra = contact_proposal.resolve(request, raw, dict(ordered))
+        except ValueError as exc:
+            model.log("contact_proposal", accepted=False, reason=str(exc)[:70])
+        else:
+            options.append(extra)
+            ids.append(region["id"])
+            model.log("contact_proposal", accepted=True, region=region["id"])
+    for key, action in ordered:
+        if len(options) >= 3:
+            break
+        if action in options:
+            continue
+        if len(options) == 2 and action["skill"] == first["skill"] and _id(key) == rid:
+            continue
+        options.append(action)
+        ids.append(_id(key))
+    # Rank only at comparison time, without disclosing the proposal source.
+    model.log(
+        "tool_proposal",
+        origin=origin,
+        option_count=len(options),
+        subject=_match(d, "subject"),
+        anchor=rid,
+    )
+    return Plan(request["view"], options, ids, origin)
+
+
+def retry_schema(anchors, raw, data):
+    try:
+        reply = protocol.parse(raw)
+    except ValueError:
+        return _schema(list(anchors))
+    name = reply.get("tool") if isinstance(reply, dict) else None
+    if not isinstance(name, str) or name not in anchors:
+        return _schema(list(anchors))
+    if name == "translate":
+        names, locked = [name], ["dyaw"]
+    elif name == "turn":
+        names, locked = [name], ["dx", "dy", "dz"]
+    elif anchors[name][1]["skill"] == "grasp" and not data.get("depth_available"):
+        return _schema(list(anchors))
+    else:
+        names = [key for key in anchors if key not in {"translate", "turn"}]
+        locked = ["dx", "dy", "dz", "dyaw"]
+    schema = _schema(names)
+    for key in locked:
+        schema["properties"][key] = {"type": "integer", "enum": [0]}
+    return schema
+
+
+def select(model, request, plan):
+    if plan.view is not request["view"] or plan.options != request["proposed"]:
+        raise ValueError("stale or substituted physical choice")
+    d = request["view"]["data"]
+    branches = (request.get("comparison") or {}).get("branches")
+    items = []
+    for i, (a, rid) in enumerate(zip(plan.options, plan.ids, strict=True)):
+        item = _description(a, rid)
+        if branches:
+            b = branches[i]
+            if b["action"] != a:
+                raise ValueError("counterfactual mismatch")
+            item.update(fit=b["score"], steps=b["duration_steps"])
+        if a["skill"] == "grasp":
+            item["matches_subject"] = rid is not None and rid == _match(d, "subject")
+            item["previous_failure_distance_mm"] = _retry_distance(d, a)
+            item["depth_measured"] = any(a["args"] == r.get("depth_contact") for r in d["regions"])
+        if a["skill"] == "release":
+            item["matches_receiver"] = rid is not None and rid == _match(d, "destination")
+        items.append(item)
+
+    def order(i):
+        item = items[i]
+        distance = item.get("previous_failure_distance_mm")
+        return (
+            distance is not None and distance <= 10,
+            item.get("fit", 0) < 0,
+            not item.get("depth_measured"),
+            not item.get("matches_receiver"),
+            not item.get("matches_subject"),
+            -item.get("fit", 0),
+        )
+
+    indices = sorted(range(len(items)), key=order)
+    labels = "ABC"[: len(items)]
+    payload = dict(
+        goal=d["instruction"],
+        load=compact.hold_state(d),
+        gap_mm=d["opening_mm"],
+        previous=feedback.explain(request),
+        choices={k: items[i] for k, i in zip(labels, indices, strict=True)},
+    )
+    if d.get("spatial_evidence"):
+        payload["spatial"] = d["spatial_evidence"]
+    schema = dict(
+        type="object",
+        additionalProperties=False,
+        required=["choice"],
+        properties={"choice": {"type": "string", "enum": list(labels)}},
+    )
+    raw = model.call(
+        "selection",
+        "Independently choose the most plausible useful motion. Negative fit warns "
+        "of infeasibility. Avoid repeating a failed site. Inspect when identity is unclear. "
+        "Transport a held load to the receiver. Output the letter only in JSON.",
+        payload,
+        schema,
+    )
+    answer = protocol.parse(raw)
+    if (
+        not isinstance(answer, dict)
+        or set(answer) != {"choice"}
+        or answer["choice"] not in list(labels)
+    ):
+        raise ValueError("invalid physical comparison")
+    index = indices[labels.index(answer["choice"])]
+    model.log(
+        "tool_selection",
+        selected=index,
+        presentation=indices,
+        comparisons=items,
+        novel=plan.options[index] not in grounding.actions(request).values(),
+    )
+    return index

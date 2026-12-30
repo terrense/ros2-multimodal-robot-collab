@@ -20,7 +20,12 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 class LocalModel:
-    def __init__(self, log, usage=None):
+    def __init__(self, log, usage=None, *, interface="menu"):
+        if interface not in ("menu", "metric"):
+            raise ValueError("unknown RUA control interface")
+        self.interface = interface
+        self._plan = None
+        self.refine_enabled = os.getenv("RUA_CONTACT_REFINEMENT", "1") == "1"
         self.url = os.environ.get("RUA_MODEL_URL", "http://127.0.0.1:18875/v1/chat/completions")
         uri = urlsplit(self.url)
         if (
@@ -137,9 +142,26 @@ class LocalModel:
         return None
 
     def transact(self, stage, data):
+        from . import metric_policy
+
+        if self.interface == "metric" and "memory" in data:
+            data = dict(data, require_pick_evidence=True)
         refined = None
         if stage == "proposal":
             self._contact = None
+            self._plan = None
+            if self.interface == "metric" and "memory" in data:
+                self._plan = metric_policy.propose(self, data)
+                if self._plan:
+                    return json.dumps(dict(options=self._plan.options))
+                self.log("tool_fallback", reason="invalid_arguments")
+        elif stage == "selection" and self._plan is not None:
+            plan, self._plan = self._plan, None
+            index = metric_policy.select(self, data, plan)
+            action = plan.options[index]
+            if action["skill"] == "grasp" and plan.ids[index] is not None:
+                self._contact = (plan.view, plan.ids[index], action)
+            return json.dumps(dict(selected=index, reason="physical comparison"))
         elif stage == "selection" and self._contact is not None:
             view, _, action = self._contact
             if data["view"] is view and action in data["proposed"]:
