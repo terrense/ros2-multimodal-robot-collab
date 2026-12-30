@@ -161,6 +161,8 @@ class Arm:
             rising = 0
             recent_gaps = []
             brake = 0
+            intentional_hold = False
+            held_samples = 0
             # Sample zero is closure. The next entries are measured replies.
             self._report["lift_z_gap_mm"] = []
             self._report["ramped_lift"] = self.ramped_lift
@@ -266,6 +268,13 @@ class Arm:
             residuals.append(distance)
             if distance < best - 0.001:
                 best, stale = distance, 0
+            elif lifting and intentional_hold and held_samples < 8:
+                # The preceding translation and rotation request was zero.
+                # A stationary reply is expected. Do not purchase unlimited
+                # stall grace or reset any genuine previous failed advances.
+                # The lift cap, global budget and gap guards count every tick.
+                held_samples += 1
+                self._report["lift_hold_samples"] = held_samples
             else:
                 stale += 1
             # After overshoot the best-ever sample can be a single pass
@@ -350,6 +359,7 @@ class Arm:
                 norm = np.linalg.norm(cmd[:3])
                 if norm > ceiling:
                     cmd[:3] *= ceiling / norm
+            intentional_hold = lifting and brake >= 3
             if lifting and brake:
                 ceiling = (0.35, 0.15, 0.0, 0.0)[brake - 1]
                 norm = np.linalg.norm(cmd[:6])
