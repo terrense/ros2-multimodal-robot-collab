@@ -58,6 +58,8 @@ def public(history, frame, rua, *, variant="rua"):
         result["memory"] = recovery.prepare(history, frame, variant)
         if blind := feedback.occluded_directions(history, frame):
             result["memory"]["lost_camera_directions_mm"] = blind
+        if missed := feedback.approach_stops(history, frame):
+            result["memory"]["approach_stops"] = missed
         if stops := feedback.repeated_descents(history, frame):
             result["memory"]["vertical_stops"] = stops
         if _observed_open_start(history, frame):

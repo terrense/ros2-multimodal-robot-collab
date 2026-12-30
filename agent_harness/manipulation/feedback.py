@@ -25,6 +25,47 @@ def occluded_directions(history, frame):
     return directions
 
 
+def approach_stops(history, frame):
+    """Keep local evidence across inspection moves, without inheriting object IDs."""
+    stops = []
+    for i in range(len(history) - 1, max(-1, len(history) - 7), -1):
+        action = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        m = after.get("execution") or {}
+        if (
+            m.get("skill") != action["skill"] or action["skill"] not in {"move", "turn", "wait", "grasp"}
+            or m.get("grip_changed") is not False or m.get("track_start_tick") is not None
+            or m.get("opening_mm") != after.get("opening_mm") or after.get("opening_mm", 0) < 70
+            or m.get("actual_mm") != after.get("xyz_mm") or not m.get("actual_mm")
+            or m.get("contact_only") or (after.get("identity") or {}).get("status") == "supported"
+        ):
+            break
+        if action["skill"] != "grasp":
+            continue
+        if m.get("stage") != "transit" or m.get("status") != "blocked" or not m.get("target_mm"):
+            break
+        if dist(m["actual_mm"][:2], frame["data"]["xyz_mm"][:2]) > 130:
+            continue
+        stops.append(dict(
+            xy=m["target_mm"][:2], yaw=action["args"]["yaw"],
+            error_mm=[v - t for v, t in zip(m["actual_mm"], m["target_mm"], strict=True)],
+            cause="lost_view" if m.get("visibility_retreat") else "missed_hover",
+        ))
+    return stops
+
+
+def stale_approach(stops, action):
+    if not stops or action["skill"] != "grasp":
+        return False
+    args = action["args"]
+    xy = rig.locate_mm(args["u"], args["v"], args["height"])[:2]
+    same = [
+        stop for stop in stops if dist(xy, stop["xy"]) <= 12
+        and abs((args["yaw"] - stop["yaw"] + 90) % 180 - 90) < 15
+    ]
+    return len(same) >= 2 or any(stop["cause"] == "lost_view" for stop in same)
+
+
 def repeated_descents(history, frame):
     """Find independent, aligned vertical stops in the current open-jaw run."""
     attempts = []

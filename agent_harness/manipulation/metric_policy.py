@@ -175,6 +175,25 @@ def _press(request, rid, base):
     return press
 
 
+def _revise_approach(request, anchors):
+    """Propose a new wrist angle through the same checks as a model offset."""
+    stops = request["memory"].get("approach_stops")
+    if not stops or request["view"]["data"].get("depth_available"):
+        return
+    for name, (_, base) in list(anchors.items()):
+        if not feedback.stale_approach(stops, base):
+            continue
+        for yaw in (30, -30, 60, -60):
+            reply = json.dumps(dict(tool=name, dx=0, dy=0, dz=0, dyaw=yaw))
+            try:
+                region, action = compile_tool(request, anchors, reply)
+            except ValueError:
+                continue
+            if not feedback.stale_approach(stops, action):
+                anchors[name] = (region, action)
+                break
+
+
 def _anchors(request):
     d = request["view"]["data"]
     allowed = grounding.actions(request)
@@ -225,6 +244,7 @@ def _anchors(request):
             and (compact.hold_state(d) != "uncertain" or (d.get("execution") or {}).get("contact_only"))
         ):
             anchors["turn"] = (None, turn)
+    _revise_approach(request, anchors)
     return anchors, ordered
 
 
@@ -275,6 +295,8 @@ def context(request, anchors):
         info["stalled_hover_xy_mm"] = missed
     if stops := request["memory"].get("vertical_stops"):
         info["vertical_stops"] = stops
+    if stops := request["memory"].get("approach_stops"):
+        info["recent_approaches"] = stops
     if blind := request["memory"].get("lost_camera_directions_mm"):
         info["avoid_directions_that_hid_fingers_mm"] = blind
     if misses := feedback.recent_misses(request):
@@ -465,6 +487,11 @@ def propose(model, request):
             "In-place contact. Choose a short translate of 4-60 mm with zero dyaw, "
             "wait to inspect, or open to let go when done. Positive z is up. "
             "Use integer dx,dy,dz in work-frame mm. Default offsets are zero."
+        )
+    if "recent_approaches" in info:
+        prompt += (
+            " Recent approaches give XY, yaw and measured error (actual minus target) in mm."
+            " On lost_view change wrist angle. On repeated missed_hover change the approach path."
         )
     if "stalled_hover_xy_mm" in info:
         prompt += (

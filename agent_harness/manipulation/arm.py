@@ -329,11 +329,21 @@ class Arm:
                 and abs(dp[2]) <= self.Z_TOL
                 and angle <= self.ROT_TOL
             )
-            if placing:
+            open_approach = (
+                self._report["skill"] == "grasp" and stage in {"transit", "descend"}
+                and self._track is None and follow is None
+                and not self.contact_only and not s.get("carried")
+                and not s.get("absolute_pose_servo")
+                and (self.grip if grip is None else grip) == -1
+                and self._report["opening_mm"] >= self.OPEN_MM
+            )
+            if placing or open_approach:
                 travel = s["pos"] - previous_pos if previous_pos is not None else np.zeros(3)
-                if np.linalg.norm(travel) > 0.003:
+                if placing and np.linalg.norm(travel) > 0.003:
                     stable = 0
                 previous_pos = np.asarray(s["pos"]).copy()
+            else:
+                previous_pos = None
             stable = stable + 1 if near else 0
             if stable >= 2:
                 return s
@@ -413,6 +423,17 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
+            if open_approach and not near and np.linalg.norm(dp) <= 0.050:
+                # Subtract up to two measured ticks on each approaching axis.
+                # Preserve lateral corrections during a fast descent. Keep at
+                # least a quarter of the residual and never reverse the drive.
+                toward = np.sign(dp) * travel
+                reduction = np.minimum(0.020, np.minimum(2 * toward, 0.75 * np.abs(dp)))
+                damped = dp - np.sign(dp) * np.where(toward >= 0.001, reduction, 0.0)
+                translation = np.clip(damped * gain, -1, 1)
+                if not np.array_equal(cmd[:3], translation):
+                    cmd[:3] = translation
+                    self._report["approach_brakes"] = self._report.get("approach_brakes", 0) + 1
             if s.get("absolute_pose_servo") is True:
                 # A positional servo can apply almost the full displacement
                 # in one sample. Never ask for 1.8 times the residual on a
