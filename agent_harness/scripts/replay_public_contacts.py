@@ -1,20 +1,19 @@
 """Optional sparse RGB-D replay, entirely offline.
 
-Set RUA_MOVING_REPLAY to a directory of public-<tick>.npz samples and run
-pytest -s on this file. Test the measurement association in isolation: the
+Pass a directory of public-<tick>.npz samples to this module.
+Test the measurement association in isolation. The
 recordings are sparse, so do not invent intermediate camera or servo ticks.
 Report real observations and deliberate occlusion perturbations separately.
 """
 
+import argparse
 import json
-import os
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 
 import cv2
 import numpy as np
-import pytest
 
 from agent_harness.manipulation import depth, rig
 from agent_harness.manipulation.tracking import MovingContactTrack
@@ -99,9 +98,7 @@ def _replay(folder, counts):
             break
 
 
-@pytest.mark.skipif(not os.getenv("RUA_MOVING_REPLAY"), reason="No public captures configured")
-def test_sparse_public_replay():
-    root = Path(os.environ["RUA_MOVING_REPLAY"])
+def replay(root):
     counts = Counter()
     prior = rig.PROFILE
     try:
@@ -109,6 +106,14 @@ def test_sparse_public_replay():
             _replay(folder, counts)
     finally:
         rig.configure(prior)
-    print(json.dumps(counts, sort_keys=True))
-    assert counts["original_measurements"] > 0
-    assert counts["perturbed_recoveries"] <= counts["perturbed_misses"]
+    if not counts["original_measurements"]:
+        raise ValueError("no usable public captures")
+    if counts["perturbed_recoveries"] > counts["perturbed_misses"]:
+        raise RuntimeError("inconsistent association counts")
+    return counts
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    print(json.dumps(replay(parser.parse_args().directory), sort_keys=True))

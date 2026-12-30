@@ -24,3 +24,25 @@ python -m pytest -q --strict-markers agent_harness/tests/test_tracking.py agent_
 ```
 
 The first run uses only the standard library. The second uses `requirements-core.txt`. Native AUBO results belong to FactoryBench. This source review does not establish hardware support, collision freedom or task scores.
+
+## Observation-bound execution
+
+This iteration applies three ideas using RUA's existing public sensors and
+motion interface. The new modules contain independent implementations.
+
+* [OpenRUA device descriptions](https://github.com/terminalworld/OpenRUA/blob/be7eb6b01cd16ac0b9d55b747fb69008b7e4e601/openrua/sandbox/workspace.py)
+  and [depth projection](https://github.com/terminalworld/OpenRUA/blob/be7eb6b01cd16ac0b9d55b747fb69008b7e4e601/openrua/sandbox/workspace/tools/perception/px2world.py)
+  motivated the explicit work frame, numeric offsets and distinction between
+  RGB hypotheses and depth-supported contacts in [metric_policy.py](../agent_harness/manipulation/metric_policy.py).
+* [Uni replanning](https://github.com/Open-RUA/uni-robot-agent/blob/96c72ba9dc6f840deac8ff5cba001c91f4100bd2/uni_robot_agent/execution/replanning.py)
+  informed the requirement for new measurements after a failed action,
+  a single-use comparison and the separation between a dispatched command,
+  measured motion and verified task outcome.
+* [ORA motion transactions](https://github.com/fast-rua/ORA/blob/ccd1801ebec262ad5764af163519c14260c943a4/ora/environment/controllers/motion_transaction.py)
+  informed the trajectory checks in [arm.py](../agent_harness/manipulation/arm.py).
+  RUA uses measured progress to bound additional travel and restricts
+  thin-load acceleration. It has no environment collision oracle.
+
+The [interface guide](../agent_harness/manipulation/README.md) explains what
+the model can request and how to run the menu ablation. This review supplies
+design provenance only. It does not measure any upstream agent's performance.
