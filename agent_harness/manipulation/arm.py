@@ -159,6 +159,8 @@ class Arm:
         if lifting:
             start_z = last_z = float(s["pos"][2])
             rising = 0
+            recent_gaps = []
+            brake = 0
             # Sample zero is closure. The next entries are measured replies.
             self._report["lift_z_gap_mm"] = []
             self._report["ramped_lift"] = self.ramped_lift
@@ -225,6 +227,23 @@ class Arm:
                 if not self.EMPTY_MM < gap < self.OPEN_MM:
                     self._report["transport_gap_lost"] = True
                     raise _Stop("empty_closure" if gap <= self.EMPTY_MM else "close_unconfirmed")
+            if lifting:
+                # A rapidly shrinking aperture *inside* the admissible range
+                # can precede an empty close. Use a short window so that slow
+                # compression or a one-mm quantisation step cannot latch it.
+                # Maintain finger effort, remeasure, then resume in two steps.
+                # This is not a grasp classifier. Keep the ordinary stall,
+                # empty-close, progress and skill budget checks in force.
+                recent_gaps.append(gap)
+                recent_gaps = recent_gaps[-3:]
+                drop = max(recent_gaps) - gap
+                if drop >= max(3, (initial_gap + 11) // 12) and gap < recent_gaps[-2]:
+                    brake = 4
+                    self._report.setdefault(
+                        "lift_brake_at_mm", [self._report["actual_mm"][2], gap]
+                    )
+                if brake:
+                    stable = 0
             dp = goal - s["pos"]
             dr = self._orientation_error(s)
             angle = float(np.linalg.norm(dr))
@@ -331,6 +350,13 @@ class Arm:
                 norm = np.linalg.norm(cmd[:3])
                 if norm > ceiling:
                     cmd[:3] *= ceiling / norm
+            if lifting and brake:
+                ceiling = (0.35, 0.15, 0.0, 0.0)[brake - 1]
+                norm = np.linalg.norm(cmd[:6])
+                if norm > ceiling:
+                    cmd[:6] *= ceiling / norm
+                brake -= 1
+                self._report["lift_brake_steps"] = self._report.get("lift_brake_steps", 0) + 1
             s = yield from self._send(cmd)
 
     def keep(self, s, n, *, grip=None):

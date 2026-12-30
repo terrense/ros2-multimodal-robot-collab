@@ -130,6 +130,9 @@ def explain(request):
     )
     if any(m.get("correction_mm", [])):
         report["hover_adjustment_mm"] = m["correction_mm"]
+    if m.get("lift_brake_steps"):
+        report["lift_brake_steps"] = m["lift_brake_steps"]
+        report["lift_brake_at_mm"] = m["lift_brake_at_mm"]
     if m.get("transport_gap_lost"):
         report["load_signal_lost"] = True
         if narrow_stop(d):
