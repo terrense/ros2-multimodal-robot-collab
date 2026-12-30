@@ -66,6 +66,65 @@ def stale_approach(stops, action):
     return len(same) >= 2 or any(stop["cause"] == "lost_view" for stop in same)
 
 
+def consistent_shortfall(history, frame):
+    """Two nearby stops with similar residuals suggest a shallower RGB proposal.
+
+    This is evidence for comparison only. It does not qualify as a verified
+    support surface or change any motion tolerance.
+    """
+    current = frame["data"]
+    if current.get("depth_available"):
+        return None
+    stops = []
+    for i in range(len(history) - 1, max(-1, len(history) - 7), -1):
+        a = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        m = after.get("execution") or {}
+        if (
+            m.get("skill") != a["skill"] or m.get("grip_changed") is not False
+            or m.get("track_start_tick") is not None or m.get("contact_only")
+            or m.get("opening_mm") != after.get("opening_mm") or after.get("opening_mm", 0) < 70
+            or (after.get("identity") or {}).get("status") == "supported"
+            or after.get("depth_available") or m.get("finger_obstacle")
+            or not m.get("actual_mm") or m["actual_mm"] != after.get("xyz_mm")
+        ):
+            break
+        if a["skill"] == "wait" and m.get("status") == "reached":
+            continue
+        if a["skill"] == "move" and m.get("status") == "reached":
+            args = a["args"]
+            if args["z"] > 0 and not args["x"] and not args["y"]:
+                continue
+        end, goal = m["actual_mm"], m.get("target_mm")
+        if (
+            a["skill"] != "grasp" or m.get("stage") != "descend"
+            or m.get("status") != "blocked" or not goal
+            or m.get("orientation_error_mrad") is None or not 0 <= m["orientation_error_mrad"] <= 60
+            or dist(end[:2], goal[:2]) > 12 or not 10 <= end[2] - goal[2] <= 18
+        ):
+            break
+        stops.append((goal, end, [x - y for x, y in zip(end, goal, strict=True)]))
+        if len(stops) == 2:
+            target, actual, residual = stops[0]
+            if (
+                dist(target[:2], goal[:2]) <= 12 and dist(actual[:2], end[:2]) <= 12
+                and abs(actual[2] - end[2]) <= 3 and dist(residual, stops[1][2]) <= 4
+            ):
+                return dict(target_mm=target, stop_z_mm=max(actual[2], end[2]), residual_mm=residual)
+            break
+    return None
+
+
+def inspect_shortfall(request):
+    """An open hand overlapping a silhouette after two stalls needs another view."""
+    d = request["view"]["data"]
+    return bool(
+        (request.get("memory") or {}).get("approach_shortfall")
+        and d.get("carried") and d.get("opening_mm", 0) >= 70
+        and not d.get("depth_available")
+    )
+
+
 def repeated_descents(history, frame):
     """Find independent, aligned vertical stops in the current open-jaw run."""
     attempts = []

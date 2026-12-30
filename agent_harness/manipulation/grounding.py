@@ -429,6 +429,18 @@ def actions(request, *, rejected=None):
                 del allowed[name]
                 if rejected is not None:
                     rejected[name] = "inspect_displaced_subject"
+    if feedback.inspect_shortfall(request):
+        for name, action in list(allowed.items()):
+            args = action["args"]
+            if action["skill"] == "wait" or (
+                action["skill"] == "move" and args["z"] >= 0
+                and math.hypot(*args.values()) <= 60
+                and (data["xyz_mm"][2] >= 180 or (not args["x"] and not args["y"]))
+            ):
+                continue
+            del allowed[name]
+            if rejected is not None:
+                rejected[name] = "inspect_open_hand_overlap"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
@@ -459,6 +471,8 @@ def recovery_hint(request):
         return None
     if request["memory"].get("observed_open_start"):
         return "Two full-open samples above the workspace. Only vertical entry can reach a hover."
+    if feedback.inspect_shortfall(request):
+        return "A visible overlap conflicts with an open hand. Raise to clearance, then change viewpoint."
     if feedback.displaced_subject(request):
         return "The hand may cover the target. Raise vertically to reacquire it before changing sites."
     if direction := compact.stationary_move(request):

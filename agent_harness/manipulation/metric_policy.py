@@ -233,6 +233,7 @@ def _anchors(request):
     if (
         any(a["skill"] == "move" for a in allowed.values())
         and "enter_workspace" not in anchors and not feedback.displaced_subject(request)
+        and not feedback.inspect_shortfall(request)
     ):
         anchors["translate"] = (None, {"skill": "move", "args": dict(x=0, y=0, z=0)})
         turn = {"skill": "turn", "args": {"dyaw": 0}}
@@ -456,6 +457,26 @@ def _separate_motion(request, anchors, reply):
         return None
 
 
+def _shallower(request, rid, first):
+    stop = request["memory"].get("approach_shortfall")
+    d = request["view"]["data"]
+    if (
+        not stop or first["skill"] != "grasp" or rid is None or rid != _match(d, "subject")
+        or d.get("depth_available") or d.get("carried") or d["opening_mm"] < 70
+        or math.dist(_site(first)[:2], stop["target_mm"][:2]) > 12
+    ):
+        return None
+    dz = stop["stop_z_mm"] - first["args"]["height"]
+    if not 6 <= dz <= 18:
+        return None
+    reply = json.dumps(dict(tool="retry", dx=0, dy=0, dz=dz, dyaw=0))
+    try:
+        _, higher = compile_tool(request, {"retry": (rid, first)}, reply)
+    except ValueError:
+        return None
+    return higher
+
+
 def propose(model, request):
     anchors, ordered = _anchors(request)
     prompt = (
@@ -468,6 +489,9 @@ def propose(model, request):
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    if shortfall := request["memory"].get("approach_shortfall"):
+        info["two_similar_descent_stops"] = shortfall
+        prompt += " Two descents stopped short. Consider less depth or a different approach."
     presses = [pair for pair in anchors.values() if pair[1]["skill"] == "press"]
     if presses:
         prompt += (
@@ -539,6 +563,12 @@ def propose(model, request):
                 " Avoid repeating a failed contact. Inspect when uncertain."
             )
     options, ids = [first], [rid]
+    if (
+        not presses and not contact_only and any(first == base for _, base in anchors.values())
+        and (higher := _shallower(request, rid, first))
+    ):
+        options.append(higher)
+        ids.append(rid)
     if presses and first["skill"] != "press":
         press_id, alternative = presses[0]
         options.append(alternative)
@@ -552,7 +582,7 @@ def propose(model, request):
     origin = "anchor" if any(a == first for _, a in ordered) else "metric"
     d = request["view"]["data"]
     # Keep the autonomous contact mechanism available even with no pick slot.
-    region = None if contact_only else contact_proposal.opportunity(request)
+    region = None if contact_only or feedback.inspect_shortfall(request) else contact_proposal.opportunity(request)
     if region and origin == "anchor" and model.refine_enabled and len(options) < 3:
         raw = model.call("contact", *contact_proposal.describe(request, region))
         try:
