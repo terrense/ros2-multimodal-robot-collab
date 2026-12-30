@@ -5,6 +5,38 @@ from math import ceil, cos, dist, radians, sin
 from . import rig
 
 
+def stalled_transit(request):
+    """Return a stationary, missed hover target for the next decision only."""
+    data = request["view"]["data"]
+    last = data.get("execution") or {}
+    history = request.get("history")
+    if (
+        not history or last.get("skill") != "grasp"
+        or last.get("stage") != "transit" or last.get("status") != "blocked"
+        or last.get("grip_changed") or last.get("track_start_tick") is not None
+        or data.get("carried") or data["opening_mm"] < 70
+    ):
+        return None
+    start = history[-1].get("before", {}).get("xyz_mm")
+    goal = last.get("target_mm")
+    here = data["xyz_mm"]
+    if not start or not goal or dist(start, here) > 5 or dist(here[:2], goal[:2]) < 20:
+        return None
+    return goal[:2]
+
+
+def repeats_stall(request, action):
+    """A wrist-angle change alone does not change the horizontal approach."""
+    if action["skill"] != "grasp":
+        return False
+    goal = stalled_transit(request)
+    if goal is None:
+        return False
+    a = action["args"]
+    point = rig.locate_mm(a["u"], a["v"], a["height"])
+    return dist(point[:2], goal) <= 12
+
+
 def finger_margin(args):
     """Minimum projected clearance from either open finger to an XY limit."""
     xyz = rig.locate_mm(args["u"], args["v"], args["height"])

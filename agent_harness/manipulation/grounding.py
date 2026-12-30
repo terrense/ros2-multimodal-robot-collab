@@ -299,6 +299,8 @@ def actions(request, *, rejected=None):
                 why = "outside_workspace"
             elif feedback.lower_bound(data, action) > data["remaining"]:
                 why = "below_controller_minimum"
+            elif feedback.repeats_stall(request, action):
+                why = "stationary_transit"
             elif compact.suppress(action, data, memory["failures"]):
                 why = "recent_failure"
             if why:

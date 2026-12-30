@@ -164,6 +164,8 @@ def context(request, anchors):
     }
     if d.get("spatial_evidence"):
         info["spatial"] = d["spatial_evidence"]
+    if (missed := feedback.stalled_transit(request)) is not None:
+        info["stalled_hover_xy_mm"] = missed
     if old:
         info["execution"] = {
             k: old[k]
@@ -200,6 +202,8 @@ def compile_tool(request, anchors, reply):
     region, base = anchors[name]
     dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
     if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
+        if feedback.repeats_stall(request, base):
+            raise ValueError("same stalled approach")
         return region, base
     d = request["view"]["data"]
     if name == "turn":
@@ -260,6 +264,8 @@ def compile_tool(request, anchors, reply):
     action = protocol.interpret(json.dumps(action))
     if feedback.outside(d, action) or feedback.lower_bound(d, action) > d["remaining"]:
         raise ValueError("workspace or command budget")
+    if feedback.repeats_stall(request, action):
+        raise ValueError("same stalled approach")
     if compact.suppress(action, d, request["memory"]["failures"]):
         raise ValueError("recently failed")
     return region, action
@@ -276,6 +282,11 @@ def propose(model, request):
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    if "stalled_hover_xy_mm" in info:
+        prompt += (
+            " The arm stalled before descent. Change approach position, for example by a "
+            "short lateral translation. Rotating the grasp alone repeats the blocked path."
+        )
     if "turn" in anchors:
         prompt += " turn rotates in place by signed dyaw of 5 to 30 degrees. Set dx,dy,dz to zero."
     if request["view"]["data"].get("depth_available"):

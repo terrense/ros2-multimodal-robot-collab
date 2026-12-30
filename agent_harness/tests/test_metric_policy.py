@@ -52,6 +52,59 @@ def answer(**options):
     return json.dumps(dict(dict(tool="pick_7", dx=11, dy=-7, dz=3, dyaw=17), **options))
 
 
+def blocked_request():
+    req = scene()
+    data = req["view"]["data"]
+    data["xyz_mm"] = [0, -140, 185]
+    data["execution"] = dict(
+        skill="grasp", stage="transit", status="blocked", target_mm=[0, 0, 185],
+        grip_changed=False,
+    )
+    args = data["regions"][0]["grasp_hypotheses"][0]
+    data["regions"][0]["grasp_hypotheses"].append(dict(args, yaw=25))
+    req["history"] = [dict(before=dict(xyz_mm=[1, -141, 185]),
+                           action=dict(skill="grasp", args=args))]
+    return req
+
+
+def test_stalled_transit_needs_new_approach_not_another_grasp_angle():
+    req = blocked_request()
+    rejected = {}
+    options = grounding.actions(req, rejected=rejected)
+    assert rejected["grasp_7"] == rejected["angle1_7"] == "stationary_transit"
+    assert any(a["skill"] == "move" for a in options.values())
+    anchors, _ = mp._anchors(req)
+    assert "pick_7" not in anchors
+    assert mp.context(req, anchors)["stalled_hover_xy_mm"] == [0, 0]
+    _, move = mp.compile_tool(req, anchors, answer(tool="translate", dx=30, dy=0, dz=0, dyaw=0))
+    assert move["skill"] == "move"
+
+
+def test_metric_offset_cannot_reenter_recent_stalled_hover():
+    req = blocked_request()
+    data = req["view"]["data"]
+    data["execution"]["target_mm"] = [18, 0, 185]
+    anchors, _ = mp._anchors(req)
+    with pytest.raises(ValueError, match="same stalled approach"):
+        mp.compile_tool(req, anchors, answer(dx=18, dy=0, dz=0))
+    assert mp.compile_tool(req, anchors, answer(dx=-16, dy=0, dz=0))[1]["skill"] == "grasp"
+
+
+@pytest.mark.parametrize("change", ["progress", "tracking", "fresh", "descend"])
+def test_stall_does_not_blacklist_contacts_after_a_different_observation(change):
+    req = blocked_request()
+    d = req["view"]["data"]
+    if change == "progress":
+        req["history"][0]["before"]["xyz_mm"][1] -= 30
+    elif change == "tracking":
+        d["execution"]["track_start_tick"] = 0
+    elif change == "fresh":
+        d.pop("execution")
+    else:
+        d["execution"]["stage"] = "descend"
+    assert "grasp_7" in grounding.actions(req)
+
+
 def test_non_menu_contact_can_win_without_exposing_the_menu(monkeypatch):
     req = scene()
     model = LocalModel(lambda *a, **kw: None, interface="metric")
