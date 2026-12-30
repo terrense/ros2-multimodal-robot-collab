@@ -86,6 +86,9 @@ class Arm:
             self._check_label(s)
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
+            for field in ("recovered", "rejected_obstacle"):
+                if count := getattr(self._track, field, 0):
+                    self._report["track_" + field] = count
             if self._track.ambiguous:
                 self._report["track_ambiguous"] = True
                 raise _Stop("blocked")
@@ -295,6 +298,18 @@ class Arm:
                 np.clip(dr * 3, -0.6, 0.6),
                 self.grip if grip is None else grip,
             ]
+            if placing and stage in {"transit", "move"} and min(initial_gap, gap) <= 12:
+                # A thin pinch has little measurable margin before the
+                # empty threshold. Bound lateral acceleration by *observed*
+                # arm travel and brake again if the pads are converging.
+                speed = float(np.linalg.norm(travel[:2]))
+                ceiling = min(0.55, 0.14 + 32 * speed)
+                if gap < initial_gap:
+                    ceiling = min(ceiling, 0.18)
+                lateral = float(np.linalg.norm(cmd[:2]))
+                if lateral > ceiling:
+                    cmd[:2] *= ceiling / lateral
+                    self._report["thin_load_brakes"] = self._report.get("thin_load_brakes", 0) + 1
             if lifting and self.ramped_lift:
                 # Bound translation by measured rise, so delayed observations
                 # cannot accelerate the launch. On a 50 mm OSC scale, request
@@ -418,7 +433,7 @@ class Arm:
         if grasp:
             self.yaw = a["yaw"]
             if s.get("depth_m") is not None:
-                from .depth import ContactTrack
+                from .tracking import MovingContactTrack as ContactTrack
 
                 self._track = ContactTrack.start(s, a)
                 if self._track is not None and self._track.obstructed:

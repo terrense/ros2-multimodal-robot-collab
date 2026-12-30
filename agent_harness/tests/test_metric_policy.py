@@ -103,6 +103,21 @@ def test_metric_contact_cannot_override_a_guard(guard):
         mp.compile_tool(req, anchors, answer())
 
 
+def test_partial_opening_at_start_is_not_permission_to_place():
+    req = scene()
+    req["require_pick_evidence"] = True
+    data = req["view"]["data"]
+    data["opening_mm"] = 41
+    rejected = {}
+    allowed = grounding.actions(req, rejected=rejected)
+    assert rejected["release_7"] == "no_pick_or_visual_load"
+    assert "grasp_7" in allowed
+    assert "place_7" not in mp._anchors(req)[0]
+    data.update(carried=True, hand_pixels=360, identity={"status": "supported"})
+    req["history"].append({"action": allowed["grasp_7"], "before": {"carried": False}})
+    assert "place_7" in mp._anchors(req)[0]
+
+
 def test_free_translation_and_replay_protection():
     req = scene()
     anchors = mp._anchors(req)[0]

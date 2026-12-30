@@ -131,6 +131,8 @@ def context(request, anchors):
         "frame": request["view"]["seq"],
         "hand_mm": d["xyz_mm"],
         "gap_mm": d["opening_mm"],
+        "workspace_limits_mm": rig.LIMITS,
+        "depth": bool(d.get("depth_available")),
         "load": compact.hold_state(d),
         "remaining": d["remaining"],
         "subject_hint": _match(d, "subject"),
@@ -253,7 +255,8 @@ def propose(model, request):
     anchors, ordered = _anchors(request)
     prompt = (
         "Use the current robot tools. Choose an anchor and integer offsets in work-frame mm, "
-        "dyaw in degrees. Default offsets are zero. translate moves the wrist by dx,dy,dz. "
+        "dyaw in degrees. Default offsets are zero. translate needs a nonzero vector "
+        "of 4-110 mm with zero yaw. Positive z is up. "
         "For an RGB pick, alter the grasp point if needed. Other tools need zeros. "
         "Pick the requested subject. After a supported lift, place at the receiver. "
         "Do not retry a blocked pose. A visual hint can be wrong."
@@ -336,7 +339,7 @@ def select(model, request, plan):
             not item.get("depth_measured"),
             not item.get("matches_receiver"),
             not item.get("matches_subject"),
-            item.get("steps", 0),
+            -item.get("fit", 0),
         )
 
     indices = sorted(range(len(items)), key=order)

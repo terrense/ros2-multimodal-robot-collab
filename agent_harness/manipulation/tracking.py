@@ -155,3 +155,176 @@ class OpeningTracker:
             "opening_reached": reached,
             "opening_status": status,
         }
+
+
+def _visible_tops(points, top, width, yaw, center, radius):
+    """Measure an existing horizontal patch, never propose a new contact.
+
+    A raised object in the surrounding pixels can obscure the outline and
+    disqualify it as a new grasp. Keep only independently visible, connected
+    depth returns. No inpainting or insertion of the predicted position.
+    """
+    import cv2
+    import numpy as np
+
+    z = points[:, :, 2]
+    kernel = np.ones((3, 3), np.uint8)
+    level = (np.abs(z - top) <= 3).astype(np.uint8)
+    mask = cv2.morphologyEx(level, cv2.MORPH_OPEN, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    for label in range(1, count):
+        x, y, w, h, n = stats[label]
+        if n < 20 or min(x, y) < 5 or x + w > 251 or y + h > 251:
+            continue
+        roi = np.s_[y - 5 : y + h + 5, x - 5 : x + w + 5]
+        patch = labels[roi] == label
+        xy = np.ascontiguousarray(points[roi][patch, :2])
+        measured, (a, b), angle = cv2.minAreaRect(xy)
+        short, long = sorted((a, b))
+        orientation = (round(angle) + (90 if b > a else 0) + 90) % 180 - 90
+        if (
+            math.dist(measured, center) > radius
+            or abs((orientation - yaw + 90) % 180 - 90) > 10
+            or abs(short - width) > 5
+            or not 12 <= short <= 70
+            or long > min(155, 5 * short)
+            or cv2.contourArea(cv2.convexHull(xy)) < 0.65 * short * long
+            or np.min(np.linalg.norm(xy - measured, axis=1)) > 0.23 * short
+        ):
+            continue
+        rim = cv2.dilate(patch.astype(np.uint8), kernel, iterations=4).astype(bool) & ~patch
+        border = z[roi][rim]
+        if np.mean(abs(border) <= 15) < 0.18 or np.mean(border == -1000) > 0.12:
+            continue
+        yield measured, long, n, orientation, np.mean(border > top + 6) > 0.05
+
+
+class MovingContactTrack:
+    """Secondary depth measurements only within an active moving approach.
+
+    Keep the original detector, ambiguity checks and motion estimator. A
+    partial view can refine a previously verified trajectory but cannot
+    start one, renew a long gap, or become a new descent reference. The
+    independent exclusion tracker for rejected labels never uses this path.
+    """
+
+    @classmethod
+    def start(cls, sensors, args):
+        from .depth import ContactTrack, _points
+
+        primary = ContactTrack.start(sensors, args)
+        if primary is None:
+            return None
+        tops = list(_visible_tops(
+            _points(sensors["depth_m"]), primary.top, primary.width, primary.yaw,
+            primary.samples[0][1:], 4,
+        ))
+        return cls(primary, args["height"], tops[0] if len(tops) == 1 else None)
+
+    def __init__(self, primary, height, reference):
+        self.primary = primary
+        self.height = height
+        self.reference = reference
+        self.last_full = 0
+        self.last_partial = None
+        self.recovered = 0
+        self.rejected_obstacle = 0
+
+    @property
+    def samples(self):
+        return self.primary.samples
+
+    @property
+    def obstructed(self):
+        return self.primary.obstructed
+
+    @property
+    def ambiguous(self):
+        return self.primary.ambiguous
+
+    @property
+    def lost(self):
+        return self.primary.lost
+
+    def measured_motion(self, tick):
+        return self.primary.measured_motion(tick)
+
+    def descent_reference(self, tick):
+        if self.last_partial is not None and self.samples[-1][0] - self.last_partial < 24:
+            return None
+        return self.primary.descent_reference(tick)
+
+    def observe(self, tick, sensors):
+        if self.lost or tick % 3:
+            return
+        after_partial = self.last_partial is not None and self.last_partial > self.last_full
+        previous = self.measured_motion(self.samples[-1][0]) if after_partial else None
+        self.primary.observe(tick, sensors)
+        if self.lost:
+            return
+        if self.samples[-1][0] == tick:
+            if previous is not None:
+                stamp, origin, velocity = previous
+                predicted = origin + (tick - stamp) * velocity
+                if math.dist(self.samples[-1][1:], predicted) > 5:
+                    # A nearby lookalike can satisfy the original search
+                    # radius but contradict the pre-occlusion trajectory.
+                    self.samples.pop()
+                    self.primary.lost = self.primary.ambiguous = True
+                    return
+            self.last_full = tick
+            return
+        self._recover(tick, sensors)
+
+    def _recover(self, tick, sensors):
+        """Validate current measured support after a miss by the full detector."""
+        import numpy as np
+
+        from .depth import _finger_obstacle, _points
+
+        stamp, x, y = self.samples[-1]
+        if (
+            self.reference is None or self.lost or self.ambiguous or self.obstructed
+            or not 0 < tick - stamp <= 12 or not 0 < tick - self.last_full <= 12
+            or sensors.get("depth_m") is None or not 0.070 <= sensors.get("opening", 0) <= 0.085
+        ):
+            return
+        fit = self.measured_motion(stamp)
+        if fit is None:
+            return
+        _, origin, velocity = fit
+        predicted = origin + (tick - stamp) * velocity
+        track = self.primary
+        points = _points(sensors["depth_m"])
+        tops = list(_visible_tops(
+            points, track.top, track.width, track.yaw, (x, y), 4 + 2 * (tick - stamp)
+        ))
+        if len(tops) > 1:
+            track.lost = track.ambiguous = True
+            return
+        if not tops:
+            return
+        measured, length, n, angle, obscured = tops[0]
+        _, original_length, original_n, _, _ = self.reference
+        # Limit recovery to the two visibility failures in the primary
+        # detector. Do not rescue a failed fit in an otherwise clear view.
+        near_hand = math.dist((*measured, track.top), 1000 * np.asarray(sensors["pos"])) < 55
+        if not (obscured or near_hand):
+            return
+        if abs(length - original_length) > 0.1 * original_length or n < 0.75 * original_n:
+            return
+        if _finger_obstacle(points, measured, angle, self.height, track.top) or _finger_obstacle(
+            points, predicted, track.yaw, self.height, track.top
+        ):
+            # A partial outline cannot clear an earlier obstruction or gain
+            # a fresh time stamp when the jaw corridor has conflicting data.
+            self.rejected_obstacle += 1
+            return
+        if np.linalg.norm(measured - predicted) > 3:
+            return
+        self.samples.append((tick, *measured))
+        if self.measured_motion(tick) is None:
+            self.samples.pop()
+            return
+        self.recovered += 1
+        self.last_partial = tick

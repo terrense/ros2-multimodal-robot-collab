@@ -144,6 +144,8 @@ class LocalModel:
     def transact(self, stage, data):
         from . import metric_policy
 
+        if self.interface == "metric" and "memory" in data:
+            data = dict(data, require_pick_evidence=True)
         refined = None
         if stage == "proposal":
             self._contact = None

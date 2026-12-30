@@ -281,6 +281,20 @@ def actions(request, *, rejected=None):
                 why = "unverified_substitute"
             elif action["skill"] == "release" and not 5 < data["opening_mm"] < 70:
                 why = "no_load_signal"
+            elif (
+                request.get("require_pick_evidence")
+                and action["skill"] == "release"
+                and load == "unconfirmed"
+                and not data.get("carried")
+                and not any(
+                    h.get("action", {}).get("skill") in {"grasp", "close"}
+                    or h.get("before", {}).get("carried")
+                    for h in request.get("history", [])
+                )
+            ):
+                # At reset some drivers report a half-open *empty* hand.
+                # A nonzero aperture by itself must not trigger transport.
+                why = "no_pick_or_visual_load"
             elif feedback.outside(data, action):
                 why = "outside_workspace"
             elif feedback.lower_bound(data, action) > data["remaining"]:
