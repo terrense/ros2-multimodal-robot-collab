@@ -40,6 +40,7 @@ class Arm:
         self.yaw = 0
         self._report = {}
         self._track = None
+        self._requested_label = self._last_label = None
 
     def receipt(self):
         """Detached integer telemetry. 'reached' does not imply task success."""
@@ -81,6 +82,8 @@ class Arm:
         counts = self._report["stage_steps"]
         stage = self._report["stage"]
         counts[stage] = counts.get(stage, 0) + 1
+        if self._requested_label and stage == "descend" and self._report["skill"] == "grasp":
+            self._check_label(s)
         if self._track is not None and stage in {"raise", "transit", "descend"}:
             self._track.observe(self._report["steps"], s)
             if self._track.ambiguous:
@@ -90,6 +93,20 @@ class Arm:
                 self._report["finger_obstacle"] = True
                 raise _Stop("blocked")
         return s
+
+    def _check_label(self, s):
+        """Two consecutive reads during an aligned approach may veto closing."""
+        from .printed_label import read_digit
+
+        images = s.get("images")
+        aligned = np.linalg.norm(self._report["error_mm"][:2]) <= 15
+        seen = read_digit(images[1]) if aligned and images is not None and len(images) > 1 else None
+        if seen is not None and seen == self._last_label:
+            self._report["label_read_tick"] = self._report["steps"]
+            if seen != self._requested_label:
+                self._report["label_conflict"] = True
+                raise _Stop("blocked")
+        self._last_label = seen
 
     @staticmethod
     def _check_bounds(goal):
@@ -460,7 +477,7 @@ class Arm:
             raise _Stop("empty_closure")
         yield from self.target(s, [x, y, lift_z], stage="lift")
 
-    def execute(self, s, action, remaining=None):
+    def execute(self, s, action, remaining=None, *, requested_label=None):
         """Yield bounded 7D OSC controls for one skill, consuming only fresh public sensors.
 
         Pass a positive remaining control horizon when known. A rejected action
@@ -470,6 +487,8 @@ class Arm:
         if remaining is not None and (type(remaining) is not int or remaining < 1):
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
+        self._last_label = None
+        self._requested_label = requested_label
         self._track = None
         self._descent_origin = None
         self._follow = None

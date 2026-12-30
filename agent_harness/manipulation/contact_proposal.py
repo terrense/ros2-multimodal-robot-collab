@@ -12,9 +12,22 @@ from . import compact, feedback, protocol, rig
 
 def opportunity(request):
     d = request["view"]["data"]
-    if "memory" not in request or d.get("depth_available") or d["opening_mm"] < 70:
+    if "memory" not in request or d.get("depth_available"):
         return None
     if compact.hold_state(d) in {"uncertain", "supported"} or d.get("carried"):
+        return None
+    last = d.get("execution") or {}
+    # A partial aperture alone is never permission to reopen. An actual
+    # empty pick with a matching fresh reading can retry through Arm's
+    # normal raise, open and measured open-before-descent checks.
+    if d["opening_mm"] < 70 and not (
+        last.get("skill") == "grasp"
+        and last.get("status") == "empty_closure"
+        and last.get("stage") in {"close", "lift"}
+        and 0 <= d["opening_mm"] <= 5
+        and last.get("opening_mm") == d["opening_mm"]
+        and (d.get("identity") or {}).get("status") != "supported"
+    ):
         return None
     matches = d.get("matches", {})
     pick = matches.get("subject", {})
@@ -28,7 +41,6 @@ def opportunity(request):
         return None
     if not 12 <= region["width_mm"] <= 220:
         return None
-    last = d.get("execution") or {}
     if region.get("grasp_hypotheses") and not (
         last.get("skill") == "grasp"
         and last.get("status") in {"blocked", "empty_closure", "timeout"}
@@ -38,9 +50,19 @@ def opportunity(request):
     return region
 
 
+def rim(region):
+    # The width at which a round centre pinch stops fitting can be
+    # smaller than the detector's threshold for calling a surface wide.
+    return region["grasp_mode"] == "edge" or (
+        region["kind"] == "round_top" and region["width_mm"] > 77
+    )
+
+
 def describe(request, region):
-    edge = region["grasp_mode"] == "edge"
+    edge = rim(region)
     z = max(30 if edge else 21, region["z_hint_mm"])
+    if not edge and region.get("grasp_hypotheses"):
+        z = region["grasp_hypotheses"][0]["height"]
     center = rig.locate_mm(region["u"], region["v"], z)
     d = request["view"]["data"]
     previous = d.get("execution") or {}
@@ -60,6 +82,12 @@ def describe(request, region):
     if failed.get("skill") == "grasp":
         a = failed["args"]
         context["prior_pick_mm"] = rig.locate_mm(a["u"], a["v"], a["height"])
+        if previous.get("skill") == "grasp" and previous.get("stage") in {"descend", "close", "lift"}:
+            # Use the corrected site, even if the wrist refined it after
+            # dispatch. The lift's height is not the contact height.
+            site = previous.get("target_mm")
+            if site:
+                context["prior_pick_mm"][:2] = site[:2]
     bounds = {
         "bearing": (-180, 180),
         "radius_percent": (34, 47) if edge else (0, 20),
@@ -89,6 +117,14 @@ def describe(request, region):
     return system, context, schema
 
 
+class RetryContact(ValueError):
+    """A valid geometric request that can be revised without another observation."""
+
+    def __init__(self, reason, params):
+        super().__init__(reason)
+        self.params = params
+
+
 def resolve(request, raw, choices):
     region = opportunity(request)
     if region is None:
@@ -110,7 +146,7 @@ def resolve(request, raw, choices):
     y += radius * math.sin(angle)
     u, v = project((x / 1000, y / 1000, z / 1000), 999)
     yaw = obj["yaw_delta"]
-    if region["grasp_mode"] == "edge":
+    if rim(region):
         yaw = (obj["bearing"] + yaw) % 180 - 90
     args = dict(u=u, v=v, height=z, yaw=yaw)
     action = protocol.interpret(json.dumps(dict(skill="grasp", args=args)))
@@ -118,9 +154,9 @@ def resolve(request, raw, choices):
     if action in choices.values() or any(
         args in r.get("grasp_hypotheses", []) for r in d["regions"]
     ):
-        raise ValueError("duplicate pinch")
+        raise RetryContact("duplicate pinch", obj)
     if feedback.outside(d, action) or feedback.finger_margin(args) < 0:
-        raise ValueError("finger clearance")
+        raise RetryContact("finger clearance", obj)
     if feedback.lower_bound(d, action) > d["remaining"]:
         raise ValueError("budget")
     if compact.suppress(action, d, request["memory"]["failures"]):
@@ -128,10 +164,10 @@ def resolve(request, raw, choices):
     # A diameter alone is insufficient when a region is foreshortened or merged.
     from .recovery import _region
 
-    nearest, _ = _region(d, args)
-    if nearest is not region:
-        raise ValueError("contact outside matched image region")
+    nearest, overlaps = _region(d, args)
+    if nearest is not region or overlaps != 1:
+        raise RetryContact("contact outside unique image region", obj)
     old = context.get("prior_pick_mm")
-    if old and math.dist((x, y), old[:2]) <= rig.XY_TOL_MM:
-        raise ValueError("same site")
+    if old and math.dist(rig.locate_mm(u, v, z)[:2], old[:2]) <= rig.XY_TOL_MM:
+        raise RetryContact("same site", obj)
     return action

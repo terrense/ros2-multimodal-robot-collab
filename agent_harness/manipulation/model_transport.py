@@ -109,12 +109,20 @@ class LocalModel:
         options = batch["options"]
         if len(options) == 3 and options[2]["skill"] != "grasp":
             return result
-        raw = self.call("contact", *contact_proposal.describe(data, region))
-        try:
-            action = contact_proposal.resolve(data, raw, grounding.actions(data))
-        except ValueError as error:
-            self.log("contact_proposal", accepted=False, reason=str(error)[:80])
-            return result
+        system, context, schema = contact_proposal.describe(data, region)
+        choices = grounding.actions(data)
+        for attempt in range(2):
+            raw = self.call("contact", system, context, schema)
+            try:
+                action = contact_proposal.resolve(data, raw, choices)
+                break
+            except ValueError as error:
+                if attempt or not isinstance(error, contact_proposal.RetryContact):
+                    self.log("contact_proposal", accepted=False, reason=str(error)[:80])
+                    return result
+                self.log("contact_retry", reason=str(error))
+                context = dict(context, rejected=error.params, reason=str(error))
+                system += " Revise the bearing to clear the obstruction or avoid the rejected site."
         # Preserve both planner choices. Only the optional visual slot can
         # be filled by a new contact. It must also win the normal comparison.
         self._contact = (data["view"], region["id"], action)

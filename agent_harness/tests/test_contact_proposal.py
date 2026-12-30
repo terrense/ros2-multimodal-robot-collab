@@ -116,3 +116,55 @@ def test_invalid_refinement_keeps_original_options(monkeypatch):
     options = grounding.expand("proposal", r, '{"first":"move_x+","second":"wait"}')
     assert model._refine(r, options) == options
     assert model._contact is None
+
+
+def test_retry_matches_empty_grasp_and_never_reopens_an_ambiguous_load():
+    r = request()
+    data = r["view"]["data"]
+    data["opening_mm"] = 3
+    assert contact_proposal.opportunity(r) is None
+    last = dict(skill="grasp", stage="close", status="empty_closure", opening_mm=3)
+    data["execution"] = last
+    assert contact_proposal.opportunity(r) is data["regions"][0]
+    last["opening_mm"] = 4
+    assert contact_proposal.opportunity(r) is None
+    last["opening_mm"] = 3
+    data["identity"] = {"status": "supported"}
+    assert contact_proposal.opportunity(r) is None
+
+
+def test_corrected_endpoint_and_new_physical_pick_compared_in_same_plane():
+    r = request()
+    data = r["view"]["data"]
+    region = data["regions"][0]
+    region.update(grasp_mode="center", kind="round_top", width_mm=83)
+    assert contact_proposal.describe(r, region)[2]["properties"]["radius_percent"]["minimum"] == 34
+    pick = contact_proposal.resolve(r, ask(), {})["args"]
+    site = rig.locate_mm(pick["u"], pick["v"], pick["height"])
+    data["execution"] = dict(skill="grasp", stage="descend", status="blocked", target_mm=site)
+    r["history"] = [dict(action=dict(skill="grasp", args=dict(pick, u=pick["u"] - 30)))]
+    with pytest.raises(ValueError, match="same site"):
+        contact_proposal.resolve(r, ask(), {})
+    data["regions"].append(dict(region, id=8))
+    with pytest.raises(ValueError, match="unique image"):
+        contact_proposal.resolve(r, ask(), {})
+
+
+def test_rejected_geometry_can_be_revised_once(monkeypatch):
+    r = request()
+    log, contexts = [], []
+    model = LocalModel(lambda event, **kw: log.append(event))
+    region = r["view"]["data"]["regions"][0]
+    region["grasp_hypotheses"] = [contact_proposal.resolve(r, ask(), {})["args"]]
+    r["view"]["data"]["execution"] = dict(skill="grasp", stage="descend", status="blocked")
+
+    def call(stage, system, context, schema):
+        contexts.append(context)
+        return ask() if len(contexts) == 1 else ask(bearing=-45)
+
+    monkeypatch.setattr(model, "call", call)
+    options = grounding.expand("proposal", r, '{"first":"move_x+","second":"wait"}')
+    answer = json.loads(model._refine(r, options))
+    assert len(contexts) == 2 and contexts[1]["reason"] == "duplicate pinch"
+    assert log == ["contact_retry", "contact_proposal"]
+    assert answer["options"][-1]["args"]["yaw"] == 45

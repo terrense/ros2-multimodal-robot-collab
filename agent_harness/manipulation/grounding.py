@@ -68,14 +68,20 @@ class Observer:
                 if a in region.get("grasp_hypotheses", []) or region["id"] == refined_region:
                     self.reference = (sensors, region)
                     destination = data.get("matches", {}).get("destination", {})
-                    if destination.get("spatial") and region.get("grasp_mode") == "edge":
+                    from . import contact_proposal
+
+                    refined_rim = region["id"] == refined_region and contact_proposal.rim(region)
+                    if destination.get("spatial") and (region.get("grasp_mode") == "edge" or refined_rim):
                         from . import rig
 
                         self.receiver = next(
                             (r for r in data["regions"] if r["id"] == destination["best_id"]), None
                         )
                         xyz = rig.locate_mm(a["u"], a["v"], a["height"])
-                        self.offset = [xyz[j] - region["xyz_mm"][j] for j in (0, 1)]
+                        center = region["xyz_mm"]
+                        if refined_rim:
+                            center = rig.locate_mm(region["u"], region["v"], a["height"])
+                        self.offset = [xyz[j] - center[j] for j in (0, 1)]
                     break
         # Sending an open or transport request is not evidence of release.
         # Preserve appearance until an actual aperture reading refutes a load.
@@ -430,6 +436,8 @@ def prepare(stage, request, *, refined=None):
         previous=data.get("execution", {}).get("status", "none"),
         remaining=data["remaining"],
     )
+    if (data.get("execution") or {}).get("label_conflict"):
+        context["previous"] = "different printed label at the last grasp, inspect another object"
     if request["history"]:
         context["last_action"] = request["history"][-1]["action"]
     if "memory" in request:

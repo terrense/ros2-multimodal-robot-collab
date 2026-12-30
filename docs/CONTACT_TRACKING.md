@@ -14,7 +14,9 @@ Each reference permits at most 95 mm displacement. A handoff can therefore allow
 
 ### When an image menu misses a contact
 
-[Contact proposal](../agent_harness/manipulation/contact_proposal.py) gives the local planner one additional structured call after a failed close, lift or descent, or when a matched region has no grasp point. The model chooses a work-plane bearing, radius as a percentage of apparent width and jaw angle correction. The controller projects that point into the camera and rejects an invalid action, disputed object role, footprint outside bounds, incompatible region, repeated site, insufficient budget or evidence of a load. A depth view retains the measured tracking path. A text-only model receives region measurements and feedback, not the camera pixels.
+[Contact proposal](../agent_harness/manipulation/contact_proposal.py) gives the local planner a structured call after a failed close, lift or descent, or when a matched region has no grasp point. The model chooses a work-plane bearing, radius as a percentage of apparent width and jaw angle correction. The controller projects that point into the camera and rejects an invalid action, disputed object role, footprint outside bounds, incompatible region, repeated site, insufficient budget or evidence of a load. A depth view retains the measured tracking path. A text-only model receives region measurements and feedback, not the camera pixels.
+
+A valid but infeasible point can receive one correction request. The model sees its rejected parameters and the geometric reason. Both requests count toward inference usage. Both pass the same admission checks. The receipt's corrected XY replaces the original aim when checking a repeat, and a new projected point must map to just one compatible region. A round silhouette wider than the 77 mm jaw allowance can request a local edge contact even when its original menu contains centre picks. A measured empty closure can reopen for another approach only when the fresh gap agrees with the receipt and no load evidence conflicts.
 
 The two original model proposals remain. A new pinch can use the optional third slot, replacing an extra visual grasp if present. Only a proposal bound to the current decision can proceed to comparison and selection. A new point may be wrong even if the geometry checks pass. Exposure, selection, execution, physical retention and task completion need separate measurements. Set `RUA_CONTACT_REFINEMENT=0` to disable only the extra proposal.
 
@@ -52,6 +54,12 @@ The language extractor copies the subject and destination from the instruction. 
 * During a supported rim hold, re-detect the receiving surface near the previous metric estimate. Apply the lateral displacement from the original object centre to the grasp to the release proposal. This assumes a fixed wrist yaw, a static destination and no slip. Occlusion or loss of appearance evidence disables the correction.
 
 The pose estimate can be wrong when the crop merges nearby objects or contains reflections. Validate the outcome independently. No native label, scene index or success signal enters proposal selection.
+
+### Rejecting a visibly different label
+
+If the extracted subject ends in a single digit and occurs literally in the instruction, the arm can check that identifier against the [wrist view](../agent_harness/manipulation/printed_label.py) during descent. Two consecutive readings of the same different digit within 15 mm of lateral alignment interrupt descent before closing. A missing or unaligned frame breaks agreement. The planner sees a conflict and the receipt records the control tick. A match never overrides another stop. An unreadable label adds no evidence.
+
+This reader compares a single upright dark glyph on a bright panel with synthetic OpenCV fonts. It can confuse letter shapes or read a neighbouring label. It cannot infer a hidden number or match a parcel across views. An aborted approach does not establish that the next choice will be correct.
 
 ## Closure and residual loads
 

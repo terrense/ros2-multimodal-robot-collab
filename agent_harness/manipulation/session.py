@@ -4,6 +4,7 @@ import contextvars
 import json
 import os
 import queue
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -44,6 +45,16 @@ class Stream(episode.BrokerBackend):
 
 def mm(s):
     return np.rint(1000 * np.asarray(s["pos"])).astype(int).tolist()
+
+
+def requested_digit(instruction, subject):
+    """Only a literal, single trailing identifier in a grounded noun phrase."""
+    if not subject or len(re.findall(r"\d", subject)) != 1:
+        return None
+    if not re.search(r"(?<!\w)" + re.escape(subject) + r"(?!\w)", instruction, re.I):
+        return None
+    suffix = re.fullmatch(r".*[^\W\d_]\s+#?([0-9])", subject)
+    return suffix[1] if suffix else None
 
 
 class Session:
@@ -159,7 +170,8 @@ class Session:
         self.log("dispatch", action=action)
         self.seq += 1
         self.low = mm(s)
-        return self.arm.execute(s, action, remaining=self.remaining)
+        label = requested_digit(self.instruction, self.observer.phrases.get("subject"))
+        return self.arm.execute(s, action, remaining=self.remaining, requested_label=label)
 
     def step(self, s):
         if self.failed:
