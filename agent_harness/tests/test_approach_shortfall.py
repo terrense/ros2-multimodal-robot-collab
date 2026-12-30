@@ -56,7 +56,7 @@ def test_planner_can_review_a_higher_alternative_without_stacking_offsets(monkey
     req["memory"]["approach_shortfall"] = feedback.consistent_shortfall(history, req["view"])
     for dz in (0, 8):
         model = LocalModel(lambda *a, **kw: None, interface="metric")
-        monkeypatch.setattr(model, "call", lambda *a: answer(dx=0, dy=0, dz=dz, dyaw=0))
+        monkeypatch.setattr(model, "call", lambda *a, dz=dz: answer(dx=0, dy=0, dz=dz, dyaw=0))
         options = json.loads(model.transact("proposal", req))["options"]
         heights = [a["args"]["height"] for a in options if a["skill"] == "grasp"]
         assert heights[0] == 50 + dz
