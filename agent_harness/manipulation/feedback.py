@@ -41,6 +41,12 @@ def narrow_stop(data):
 def outside(data, act):
     """Keep a grasp's XY acceptance disk inside the workspace before proposing it."""
     skill, a = act["skill"], act["args"]
+    if skill == "turn":
+        x, y, z = data["xyz_mm"]
+        return not (
+            max(75, rig.LIMITS[2][0]) <= z <= rig.LIMITS[2][1]
+            and all(lo + 56 <= p <= hi - 56 for p, (lo, hi) in zip((x, y), rig.LIMITS[:2], strict=True))
+        )
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
     elif skill in ("grasp", "release"):
@@ -86,6 +92,8 @@ def lower_bound(data, act):
     skill, args = act["skill"], act["args"]
     if skill == "wait":
         return args["steps"]
+    if skill == "turn":
+        return 3 + ceil(abs(args["dyaw"]) / 10)
     if skill in ("open", "close"):
         return 12
     if skill == "move":

@@ -112,3 +112,18 @@ Use only recorded public RGB-D packets with their original calibration.
 The replay separates natural misses from induced occlusions and compares
 against the unperturbed detector, which is a reference measurement without
 ground truth. See the [source review](../../docs/SYSTEM1_SOURCES.md).
+
+### Incremental wrist rotation
+
+A subsequent interface revision adds `turn`. It accepts a signed, nonzero
+work-frame yaw increment from 5 to 30 degrees with zero translation. The
+controller uses measured wrist yaw at dispatch, holds the current position
+and jaw command, and checks two consecutive in-tolerance samples. It blocks
+turns below 75 mm, near horizontal limits, on a thin pinch, or outside the
+downward orientation tolerance. This is not arbitrary-axis dexterous control.
+A blocked turn clears the unmet rotation target. The next action must use a
+fresh observation.
+
+The second proposal attempt narrows its argument schema after incompatible
+offsets, with an independent parser and controller recheck. Existing
+measurements at revision `3dd894d` predate these two changes.

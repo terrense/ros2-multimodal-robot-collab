@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from . import rig
+from . import feedback, rig
 from .tracking import OpeningTracker
 from .vision import locate
 
@@ -50,8 +50,18 @@ class Arm:
         ref = Rotation.from_euler("z", self.yaw, degrees=True) * Rotation.from_quat([1, 0, 0, 0])
         return (ref * Rotation.from_quat(s["quat"]).inv()).as_rotvec()
 
+    @staticmethod
+    def measured_yaw(s):
+        """Work-frame yaw is meaningful only near the calibrated downward pose."""
+        matrix = Rotation.from_quat(s["quat"]).as_matrix()
+        if matrix[2, 2] > -np.cos(0.055):
+            return None
+        return round(float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0]))))
+
     def _read(self, s):
         actual = _millimetres(s["pos"])
+        if self._report.get("stage") == "turn":
+            self._report["measured_yaw"] = self.measured_yaw(s)
         self._report.update(
             actual_mm=actual,
             error_mm=[x - y for x, y in zip(self._report["target_mm"], actual, strict=True)],
@@ -135,7 +145,9 @@ class Arm:
         # the *starting* aperture is consistent with retaining something.
         gap = self._report["opening_mm"]
         initial_gap = gap
-        loaded_move = stage == "move" and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        loaded_move = (
+            stage in {"move", "turn"} and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
+        )
         placing = self._report["skill"] == "release" or loaded_move
         if loaded_move:
             self._report["guarded_move"] = True
@@ -390,6 +402,24 @@ class Arm:
                 yield from self.keep(s, n)
             else:
                 yield from self._jaw(s, name == "close", n)
+            return
+        if name == "turn":
+            current = self.measured_yaw(s)
+            delta = a["dyaw"]
+            if (current is None or type(delta) is not int or not 5 <= abs(delta) <= 30
+                    or self.EMPTY_MM < self._report["opening_mm"] <= 12
+                    or feedback.outside({"xyz_mm": _millimetres(start)}, {"skill": name, "args": a})):
+                raise _Stop("blocked")
+            self._require(3 + int(np.ceil(abs(delta) / 10)))
+            self.yaw = (current + delta + 180) % 360 - 180
+            self._report.update(target_yaw=self.yaw, start_yaw=current)
+            try:
+                yield from self.target(s, start.copy(), stage="turn", limit=24, grip=0)
+            except _Stop:
+                # A following translation must not retry a blocked rotation.
+                measured = self._report.get("measured_yaw")
+                self.yaw = current if measured is None else measured
+                raise
             return
         if name == "move":
             goal = start + np.array([a[k] for k in "xyz"]) / 1000

@@ -120,6 +120,15 @@ def _anchors(request):
         anchors.setdefault(name, (region, action))
     if any(a["skill"] == "move" for a in allowed.values()) and "enter_workspace" not in anchors:
         anchors["translate"] = (None, {"skill": "move", "args": dict(x=0, y=0, z=0)})
+        turn = {"skill": "turn", "args": {"dyaw": 0}}
+        if (
+            d.get("wrist_yaw") is not None
+            and not feedback.outside(d, turn)
+            and d["remaining"] >= 6
+            and not 5 < d["opening_mm"] <= 12
+            and compact.hold_state(d) != "uncertain"
+        ):
+            anchors["turn"] = (None, turn)
     return anchors, ordered
 
 
@@ -131,6 +140,7 @@ def context(request, anchors):
         "frame": request["view"]["seq"],
         "hand_mm": d["xyz_mm"],
         "gap_mm": d["opening_mm"],
+        "wrist_yaw": d.get("wrist_yaw"),
         "workspace_limits_mm": rig.LIMITS,
         "depth": bool(d.get("depth_available")),
         "load": compact.hold_state(d),
@@ -189,10 +199,14 @@ def compile_tool(request, anchors, reply):
         raise ValueError("unknown anchor")
     region, base = anchors[name]
     dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
-    if not any((dx, dy, dz, turn)) and name != "translate":
+    if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
         return region, base
     d = request["view"]["data"]
-    if name == "translate":
+    if name == "turn":
+        if dx or dy or dz or not 5 <= abs(turn) <= 30:
+            raise ValueError("turn needs zero translation and 5 to 30 degrees in either direction")
+        action = {"skill": "turn", "args": {"dyaw": turn}}
+    elif name == "translate":
         if turn or not 4 <= math.hypot(dx, dy, dz) <= 110:
             raise ValueError("translation needs 4 to 110 mm and zero yaw")
         if dz < 0 and d["xyz_mm"][2] + dz < 35:
@@ -262,10 +276,13 @@ def propose(model, request):
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    if "turn" in anchors:
+        prompt += " turn rotates in place by signed dyaw of 5 to 30 degrees. Set dx,dy,dz to zero."
     if request["view"]["data"].get("depth_available"):
         prompt += " Depth-tracked picks require zero offsets."
+    schema = _schema(list(anchors))
     for attempt in range(2):
-        raw = model.call("proposal", prompt, info, _schema(list(anchors)))
+        raw = model.call("proposal", prompt, info, schema)
         try:
             rid, first = compile_tool(request, anchors, raw)
             break
@@ -274,6 +291,7 @@ def propose(model, request):
             if attempt:
                 return None
             info["revise"] = str(exc)[:70]
+            schema = retry_schema(anchors, raw, request["view"]["data"])
     options, ids = [first], [rid]
     origin = "anchor" if any(a == first for _, a in ordered) else "metric"
     d = request["view"]["data"]
@@ -307,6 +325,29 @@ def propose(model, request):
         anchor=rid,
     )
     return Plan(request["view"], options, ids, origin)
+
+
+def retry_schema(anchors, raw, data):
+    try:
+        reply = protocol.parse(raw)
+    except ValueError:
+        return _schema(list(anchors))
+    name = reply.get("tool") if isinstance(reply, dict) else None
+    if not isinstance(name, str) or name not in anchors:
+        return _schema(list(anchors))
+    if name == "translate":
+        names, locked = [name], ["dyaw"]
+    elif name == "turn":
+        names, locked = [name], ["dx", "dy", "dz"]
+    elif anchors[name][1]["skill"] == "grasp" and not data.get("depth_available"):
+        return _schema(list(anchors))
+    else:
+        names = [key for key in anchors if key not in {"translate", "turn"}]
+        locked = ["dx", "dy", "dz", "dyaw"]
+    schema = _schema(names)
+    for key in locked:
+        schema["properties"][key] = {"type": "integer", "enum": [0]}
+    return schema
 
 
 def select(model, request, plan):

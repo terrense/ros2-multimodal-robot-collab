@@ -107,6 +107,8 @@ def _options(actions):
         _check(a["args"].keys() == bounds.keys())
         for k, (lo, hi) in bounds.items():
             _check(type(a["args"][k]) is int and lo <= a["args"][k] <= hi)
+        if a["skill"] == "turn":
+            _check(abs(a["args"]["dyaw"]) >= 5)
     return deepcopy(actions)
 
 
@@ -154,7 +156,7 @@ def _evidence(before, action, after):
             supported = True
     elif skill in ("release", "open") and gap < 70:
         suspect = "opening_unconfirmed"
-    elif skill in ("move", "wait") and _held(before) and not _held(after):
+    elif skill in ("move", "wait", "turn") and _held(before) and not _held(after):
         suspect = "hold_signal_lost"
     elif skill == "move" and max(map(abs, args.values())) >= 15 and shift < 4:
         suspect = "no_motion"
@@ -293,6 +295,8 @@ def _duration(d, action, target):
     skill, args = action["skill"], action["args"]
     if skill == "wait":
         return args["steps"]
+    if skill == "turn":
+        return 4 + round(abs(args["dyaw"]) / 4)
     if skill in ("open", "close"):
         return 12
     if skill == "move":
@@ -404,6 +408,10 @@ class _World:
             return -4, "最近同一指令已受阻，请重新观测或换方向", details
         if duration > d["remaining"]:
             return -3, "估计执行时间超过剩余步数，末态未知", details
+        if skill == "turn":
+            if feedback.outside(d, action):
+                return -3, "指尖旋转范围越界", details
+            return 0, "原地旋转手腕，接触效果未知", details
         if skill in ("move", "grasp", "release") and not all(
             lo <= n <= hi for n, (lo, hi) in zip(target, rig.LIMITS, strict=True)
         ):

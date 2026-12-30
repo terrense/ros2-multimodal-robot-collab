@@ -123,6 +123,7 @@ class Session:
             instruction=self.instruction,
             depth_available=s.get("depth_m") is not None,
             xyz_mm=mm(s),
+            wrist_yaw=Arm.measured_yaw(s),
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
         )
