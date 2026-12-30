@@ -57,6 +57,74 @@ def opening(rgb, rect):
     return dict(u=pu, v=pv, height=round(1000 * z), clearance=110)
 
 
+def _neutral_bodies(image, scaled, geometry, existing):
+    """Look for solid, low-chroma bodies on a contrasting support.
+
+    Saturated backgrounds can join the ordinary foreground mask to the
+    frame border. A small opening separates thin bridges without filling
+    gaps between neighbouring silhouettes. Work in native sensor pixels.
+    """
+    saturation = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)[:, :, 1]
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    support = (saturation > 60) & (gray > 74)
+    if not support.any():
+        return
+    mask = cv2.morphologyEx(
+        (saturation < 32).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
+    )
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    for key, (x, y, w, h, area) in enumerate(stats[1:].tolist(), 1):
+        if (
+            min(x, y, 256 - x - w, 256 - y - h) < 4
+            or min(w, h) < 8
+            or not 1.15 <= h / w <= 3.8
+            or area < 0.58 * w * h
+        ):
+            continue
+        # An upright part needs visible support on both sides and below.
+        # Reject isolated highlights against dark glass, reflections in
+        # shadow and detached pieces of a larger unsaturated arm.
+        sides = (
+            support[y : y + h, x - 4 : x],
+            support[y : y + h, x + w : x + w + 4],
+        )
+        if (
+            min(s.mean() for s in sides) < 0.45
+            or support[y + h : y + h + 4, x : x + w].mean() < 0.65
+        ):
+            continue
+        crop = gray[y : y + h, x : x + w]
+        low, mid, high = np.percentile(crop[labels[y : y + h, x : x + w] == key], (10, 50, 90))
+        if mid < 90 or high - low < 35:
+            continue
+        box = (3 * x, 3 * y, 3 * w, 3 * h, False)
+        # Do not split a known surface or relabel an existing object.
+        if any(
+            i < 3 * (x + w) and i + a > 3 * x and j < 3 * (y + h) and j + b > 3 * y
+            for (i, j, a, b, _), _region in existing
+        ):
+            continue
+        try:
+            with np.errstate(divide="raise", invalid="raise"):
+                region = geometry(scaled, box)
+                # The original foreground mask may see just the shaded
+                # side of this body. Check the full observed span.
+                edges = [
+                    locate(px * 999 / 256, region["v"], region["z_hint_mm"])
+                    for px in (x, x + w)
+                ]
+        except (FloatingPointError, ValueError):
+            continue
+        width = round(1000 * np.linalg.norm(edges[1] - edges[0]))
+        if (
+            20 <= width <= 74
+            and region["z_hint_mm"] >= 21
+            and all(lo <= p <= hi for p, (lo, hi) in zip(region["xyz_mm"], rig.LIMITS, strict=True))
+        ):
+            region["width_mm"] = width
+            yield box, region
+
+
 def proposals(rgb, base, geometry):
     """Use color and edge cues independently, without image coordinates or labels per task."""
     scaled = cv2.resize(rgb, (768, 768), interpolation=cv2.INTER_CUBIC)
@@ -93,6 +161,7 @@ def proposals(rgb, base, geometry):
         ):
             continue
         extras.append((box, r))
+    extras.extend(_neutral_bodies(rgb, scaled, geometry, base + extras))
     pairs = []
     for box, r in sorted(extras, key=lambda item: -item[0][2]) + base:
         if "surface" in r and len(pairs) < 4:

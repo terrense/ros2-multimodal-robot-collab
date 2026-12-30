@@ -96,6 +96,7 @@ class Session:
         self.probe = VisibilityProbe() if allow_visibility_probe else None
         self.camera = CameraRecovery() if allow_camera_recovery else None
         self.arm = Arm(ramped_lift=ramped_lift)
+        self.arm_layout = None
         self.excluded = ExcludedContact()
         self.motion = None
         self.low = None
@@ -153,6 +154,8 @@ class Session:
             if self.focus.attempts:
                 data["attempted_subjects"] = list(self.focus.attempts)
         self.observer.enrich(s, data)
+        if self.arm_layout is not None:
+            data["arm_layout"] = self.arm_layout
         excluded = self.excluded.mark(s, data)
         avoided = grounding._destination_contacts(data)
         self.log(
@@ -184,6 +187,13 @@ class Session:
         preview.update(instruction=self.instruction, opening_mm=round(1000 * s["opening"]))
         grounding.Observer(self.engine, phrases).enrich(s, preview)
         decision = choose(s, preview)
+        self.arm_layout = {
+            "active": decision["selected"],
+            "bases_mm": {
+                side: np.rint(np.asarray(option["base_m"]) * 1000).astype(int).tolist()
+                for side, option in s["arm_options"].items()
+            },
+        }
         if decision["selected"] != decision["initial"]:
             s = s["select_arm"](decision["selected"])
         self.log("arm_selection", **decision)

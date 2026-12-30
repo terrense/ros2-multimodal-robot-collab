@@ -172,10 +172,34 @@ def stalled_transit(request):
     return goal[:2]
 
 
+def lost_grasp_view(request):
+    """A confirmed retrace after a view loss is a camera constraint, not a collision."""
+    data = request["view"]["data"]
+    last = data.get("execution") or {}
+    history = request.get("history") or []
+    if (
+        not history or last.get("visibility_retreat") is not True
+        or last.get("skill") != "grasp" or last.get("stage") != "transit"
+        or last.get("status") != "blocked" or last.get("grip_changed") is not False
+        or history[-1]["action"]["skill"] != "grasp"
+        or last.get("opening_mm") != data["opening_mm"] or data["opening_mm"] < 70
+        or last.get("track_start_tick") is not None or not last.get("target_mm")
+        or last.get("actual_mm") != data["xyz_mm"]
+    ):
+        return None
+    return dict(xy=last["target_mm"][:2], yaw=history[-1]["action"]["args"]["yaw"])
+
+
 def repeats_stall(request, action):
     """A wrist-angle change alone does not change the horizontal approach."""
     if action["skill"] != "grasp":
         return False
+    if hidden := lost_grasp_view(request):
+        a = action["args"]
+        site = rig.locate_mm(a["u"], a["v"], a["height"])
+        # Repeating the same viewpoint also fails after switching lift on/off.
+        # Unlike a physical obstruction a new camera angle can resolve this.
+        return dist(site[:2], hidden["xy"]) <= 12 and abs(a["yaw"] - hidden["yaw"]) < 15
     goal = stalled_transit(request)
     if goal is None:
         return False

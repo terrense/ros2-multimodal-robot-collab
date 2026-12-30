@@ -43,6 +43,18 @@ def _retry_distance(data, action):
     return None
 
 
+def _cross_reach(data, action):
+    """Compare horizontal reach from the two mounts without claiming full IK."""
+    layout = data.get("arm_layout")
+    if not layout or action["skill"] not in {"grasp", "release"}:
+        return 0
+    bases = layout["bases_mm"]
+    pos = _site(action)[:2]
+    active = math.dist(bases[layout["active"]][:2], pos)
+    nearest = min(math.dist(b[:2], pos) for b in bases.values())
+    return round(active - nearest)
+
+
 def _rank(data, key, action):
     skill = action["skill"]
     if key in {"enter_workspace", "observe"}:
@@ -63,6 +75,10 @@ def _rank(data, key, action):
         distance = _retry_distance(data, action)
         score -= 32 * (distance is not None and distance <= 10)
         score -= 25 * (feedback.finger_margin(action["args"]) < 0)
+        # Without a resolved subject the old order systematically chose one
+        # image edge. Break that tie using the actual active arm's workspace.
+        # Keep every legal contact available, especially a grounded target.
+        score -= min(28, _cross_reach(data, action) // 8)
         return score
     return {"move": 6, "wait": 3, "open": 1}.get(skill, 0)
 
@@ -186,12 +202,18 @@ def context(request, anchors):
     }
     if d.get("spatial_evidence"):
         info["spatial"] = d["spatial_evidence"]
+    if d.get("arm_layout"):
+        info["arm_layout"] = d["arm_layout"]
+        for name, entry in info["anchors"].items():
+            entry["extra_reach_mm"] = _cross_reach(d, anchors[name][1])
     if intent := d.get("language", {}).get("intent"):
         info["contact_intent"] = intent
     if d.get("attempted_subjects"):
         info["transfers_attempted_unverified"] = d["attempted_subjects"]
         info["current_visual_query"] = d["language"]
-    if (missed := feedback.stalled_transit(request)) is not None:
+    if hidden := feedback.lost_grasp_view(request):
+        info["grasp_view_lost"] = hidden
+    elif (missed := feedback.stalled_transit(request)) is not None:
         info["stalled_hover_xy_mm"] = missed
     if stops := request["memory"].get("vertical_stops"):
         info["vertical_stops"] = stops
@@ -368,6 +390,10 @@ def propose(model, request):
     info = context(request, anchors)
     if "avoid_directions_that_hid_fingers_mm" in info:
         prompt += " Fingers went out of view. Choose a different direction or inspect from here."
+    if "grasp_view_lost" in info:
+        prompt += " The camera lost a finger before contact. Try another checked angle or inspect first."
+    if "arm_layout" in info:
+        prompt += " Only the active arm can move. With ambiguous objects prefer smaller extra_reach_mm."
     contact_only = (request["view"]["data"].get("execution") or {}).get("contact_only")
     if contact_only:
         prompt = (
@@ -510,6 +536,8 @@ def select(model, request, plan):
     items = []
     for i, (a, rid) in enumerate(zip(plan.options, plan.ids, strict=True)):
         item = _description(a, rid)
+        if d.get("arm_layout") and a["skill"] in {"grasp", "release"}:
+            item["extra_reach_mm"] = _cross_reach(d, a)
         if branches:
             b = branches[i]
             if b["action"] != a:
@@ -536,6 +564,7 @@ def select(model, request, plan):
             not item.get("depth_measured"),
             not item.get("matches_receiver"),
             not item.get("matches_subject"),
+            item.get("extra_reach_mm", 0) // 40,
             item.get("auto_lift") is True
             and d.get("language", {}).get("intent") in {"pull", "push", "rotate"},
             -item.get("fit", 0),
