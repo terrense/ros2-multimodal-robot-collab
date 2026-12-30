@@ -131,6 +131,7 @@ class Arm:
         # Only arm the guard for a free move when closure was commanded and
         # the *starting* aperture is consistent with retaining something.
         gap = self._report["opening_mm"]
+        initial_gap = gap
         loaded_move = stage == "move" and self.grip >= 0 and self.EMPTY_MM < gap < self.OPEN_MM
         placing = self._report["skill"] == "release" or loaded_move
         if loaded_move:
@@ -149,6 +150,7 @@ class Arm:
         # Rate-limited joints may need longer on a tall approach. Permit one
         # bounded extension only while fresh samples show actual progress.
         cap = limit
+        residuals = []
         for n in range(2 * limit + 1):
             if follow is None and stage == "transit" and self._track is not None:
                 # Once the selected patch has a reliable velocity, stop
@@ -227,6 +229,7 @@ class Arm:
             # Account for a turn in place as progress. A stationary or oscillating
             # pose outside tolerance cannot be converted into a completed phase.
             distance = float(np.linalg.norm(dp)) + 0.05 * angle
+            residuals.append(distance)
             if distance < best - 0.001:
                 best, stale = distance, 0
             else:
@@ -249,10 +252,26 @@ class Arm:
                 self._report["settling_steps"] = self._report.get("settling_steps", 0) + 1
             if n == cap:
                 approaching = stage == "transit" and distance <= 0.030
-                extend = approaching or stage == "descend" or (lifting and rising >= 3)
+                # A rate-limited arm carrying a load can still be far from
+                # its receiver. Estimate time to settle from six measured
+                # ticks. A static hand, retreat, or shrinking grip cannot
+                # purchase more travel. Keep the downstream step reserve.
+                extra = 0
+                if (
+                    placing and stage == "transit" and cap == limit
+                    and len(residuals) >= 7 and closing >= 6
+                    and initial_gap - self._report["min_gap_mm"] <= 2
+                    and 0.030 < distance <= 0.090
+                ):
+                    speed = (residuals[-7] - distance) / 6
+                    eta = int(np.ceil(distance / speed)) + 5
+                    if eta <= min(limit, 30, self._left() - reserve):
+                        extra = eta
+                        self._report["transit_eta_steps"] = eta
+                extend = extra or approaching or stage == "descend" or (lifting and rising >= 3)
                 if not extend or cap != limit or closing < 3:
                     raise _Stop("timeout")
-                cap += min(limit, 12) if approaching else limit
+                cap += extra or (min(limit, 12) if approaching else limit)
                 self._report["extended_" + ("descent" if stage == "descend" else stage)] = True
             self._require(1 + reserve)
             gain = 18 if placing else 36

@@ -17,7 +17,7 @@ def relation(instruction, subject):
         tail,
     ):
         return "central", []
-    qualifier = re.match(r"\s+(between|beside|next to|near|closest to|on top of|on|inside)\s+(.+)", tail)
+    qualifier = re.match(r"\s+(between|beside|next to|near|closest to|on top of|on|inside|in)\s+(.+)", tail)
     if not qualifier:
         return None
     op, text = qualifier.groups()
@@ -52,115 +52,203 @@ def _segments(regions):
     return singles
 
 
-def resolve(engine, sensors, data):
-    """Advisory comparison for repeated appearances and a distinct receiver."""
-    words = data.get("language", {})
-    relation_info = relation(data.get("instruction", ""), words.get("subject"))
-    destination = words.get("destination")
-    if not words.get("subject") or not destination or destination == words["subject"]:
-        return
-    matches = data["matches"]
-    if not {"subject", "destination"} <= matches.keys() or not hasattr(engine, "lookalikes"):
-        return
-    regions = data["regions"]
-    source = _scores(matches["subject"])
-    goal = _scores(matches["destination"])
-    if not source or max(source.values()) < 190:
-        return
-    exemplar = max(source, key=source.get)
-    similar = engine.lookalikes(regions, exemplar)
-    singles = _segments(regions)
-    picks = [r for r in singles if r["id"] in similar and r.get("grasp_hypotheses")]
-    others = [r for r in singles if r["id"] not in similar]
-    central = relation_info and relation_info[0] == "central"
-    if central:
-        # A central qualifier refers to the work frame, independently of
-        # destination visibility. Compare plausible current subjects even
-        # if a different viewpoint weakened the appearance match.
-        plausible = [
-            (math.hypot(*r["xyz_mm"][:2]) + 2 * (source[exemplar] - source[r["id"]]), r)
-            for r in singles
-            if r.get("grasp_hypotheses")
-            and source.get(r["id"], 0) >= max(190, source[exemplar] - 18)
-            and r["id"] != matches["destination"].get("best_id")
-            and source[r["id"]] >= goal.get(r["id"], 0)
-        ]
-        plausible.sort(key=lambda pair: pair[0])
-        if len(plausible) >= 2 and plausible[1][0] - plausible[0][0] >= 20:
-            winner = plausible[0][1]
-            if math.hypot(*winner["xyz_mm"][:2]) <= winner["width_mm"]:
-                matches["subject"] = _candidate(matches["subject"], winner["id"])
-                data["relation"] = "central"
-                others = [r for r in others if r is not winner]
-    surfaces = [r for r in others if r.get("surface") and goal.get(r["id"], 0) >= 190]
-    if not surfaces:
-        return
+def _receiver(matches, singles, source, goal, similar):
+    """A visible support can be localized independently from a grasp."""
+    possible = [
+        r for r in singles if r.get("surface") and r["id"] not in similar
+        and goal.get(r["id"], 0) >= 190
+    ]
 
     def contrast(r):
         i = r["id"]
-        return goal[i] - source[i]
+        return goal[i] - source.get(i, 0)
 
-    surfaces.sort(key=contrast, reverse=True)
-    receiver = surfaces[0]
-    if contrast(receiver) < 6:
-        return
-    # A receiving surface may be unambiguous even when the language
-    # contains no spatial qualifier or the pick itself cannot be resolved.
-    if (
-        matches["destination"]["status"] == "uncertain"
-        and (len(surfaces) == 1 or contrast(receiver) - contrast(surfaces[1]) >= 6)
-    ):
+    possible.sort(key=contrast, reverse=True)
+    if not possible or contrast(possible[0]) < 6:
+        return None
+    if len(possible) > 1 and contrast(possible[0]) - contrast(possible[1]) < 6:
+        return None
+    receiver = possible[0]
+    if matches["destination"]["status"] == "uncertain":
         matches["destination"] = _candidate(matches["destination"], receiver["id"])
-    if not relation_info or central or len(picks) < 2:
-        return
-    op, anchors = relation_info
-    if op == "between" and destination not in anchors:
-        return
-    if op in {"on", "inside", "on top of"} and destination in anchors:
-        return
-    reference = next((term for term in anchors if term != destination), None)
-    if reference:
-        cue = _scores(engine.rank(sensors, regions, reference))
-        refs = [r for r in others if r is not receiver and cue.get(r["id"], 0) >= 190]
-        if not refs:
-            return
-    else:
-        cue, refs = goal, [receiver]
-    # Require spatial support from a plausible landmark. A nearly tied
-    # alternative with different visual evidence is a reason to abstain.
+    return receiver
+
+
+def _distance(op, item, landmarks):
+    """Metric residual for a single current-frame object/landmark hypothesis."""
+    x, y = item["xyz_mm"][:2]
+    if op == "central":
+        return math.hypot(x, y)
+    ref = landmarks[0]
+    a, b = ref["xyz_mm"][:2]
+    if op == "between":
+        dx, dy = landmarks[1]["xyz_mm"][0] - a, landmarks[1]["xyz_mm"][1] - b
+        length = math.hypot(dx, dy)
+        if length < 40:
+            return None
+        frac = ((x - a) * dx + (y - b) * dy) / length**2
+        perpendicular = abs((x - a) * dy - (y - b) * dx) / length
+        if not 0.12 < frac < 0.88 or perpendicular > 0.3 * length:
+            return None
+        return perpendicular + abs(frac - 0.5) * length
+    distance = math.hypot(x - a, y - b)
+    if op in {"on", "inside", "in", "on top of"}:
+        # Overlap alone is ambiguous. Reject a measured vertical contradiction.
+        if distance > 0.5 * ref["width_mm"]:
+            return None
+        if (op in {"on", "on top of"} and item.get("stereo_confidence", 0) >= 45
+                and ref.get("stereo_confidence", 0) >= 45
+                and item["stereo_top_mm"] + 8 < ref["stereo_top_mm"]):
+            return None
+    return distance
+
+
+def _landmarks(engine, sensors, regions, singles, terms, destination, receiver, goal, similar):
+    """Bind either endpoint independently. Two anchors need not include the receiver."""
+    from itertools import product
+
+    groups = []
+    for term in terms:
+        if term == destination and receiver is not None:
+            groups.append([(receiver, 0)])
+            continue
+        cue = goal if term == destination and goal else _scores(engine.rank(sensors, regions, term))
+        peak = max(cue.values(), default=0)
+        candidates = [
+            (r, peak - cue[r["id"]]) for r in singles
+            if r is not receiver and r["id"] not in similar
+            and cue.get(r["id"], 0) >= max(190, peak - 24)
+        ]
+        if not candidates:
+            return []
+        groups.append(candidates)
+    return [
+        ([r for r, _ in group], sum(gap for _, gap in group))
+        for group in product(*groups)
+        if len({r["id"] for r, _ in group}) == len(group)
+    ]
+
+
+def _compare(op, picks, source, groups, evidence):
     scores = []
     for item in picks:
-        x, y = item["xyz_mm"][:2]
-        costs = []
-        for ref in refs:
-            a, b = ref["xyz_mm"][:2]
-            if op in {"on", "inside", "on top of"}:
-                distance = math.hypot(x - a, y - b)
-                if distance > 0.5 * ref["width_mm"]:
-                    continue
-            elif op == "between":
-                dx, dy = receiver["xyz_mm"][0] - a, receiver["xyz_mm"][1] - b
-                length = math.hypot(dx, dy)
-                if length < 40:
-                    continue
-                frac = ((x - a) * dx + (y - b) * dy) / length**2
-                perpendicular = abs((x - a) * dy - (y - b) * dx) / length
-                if not 0.12 < frac < 0.88 or perpendicular > 0.3 * length:
-                    continue
-                distance = perpendicular + abs(frac - 0.5) * length
-            else:
-                distance = math.hypot(x - a, y - b)
-            # Score the *pair*. A different weak landmark beside each
-            # instance would otherwise turn this into a pure proximity test.
-            mismatch = max(cue.values()) - cue[ref["id"]] + source[exemplar] - source[item["id"]]
-            costs.append(distance + 2 * mismatch)
-        if costs:
-            scores.append((min(costs), item["id"]))
-    scores.sort()
-    if not scores or (len(scores) > 1 and scores[1][0] - scores[0][0] < 20):
+        gap = max(source.values()) - source[item["id"]]
+        attempts = []
+        for refs, anchor_gap in groups:
+            if any(item is ref for ref in refs):
+                continue
+            distance = _distance(op, item, refs)
+            if distance is None:
+                continue
+            attempts.append((distance + 2 * (gap + anchor_gap), distance, refs))
+        if not attempts:
+            continue
+        attempts.sort(key=lambda t: t[0])
+        cost, distance, refs = attempts[0]
+        # A pair of tied landmarks can still agree on the same object, but
+        # neither landmark should be reported as a measured association.
+        anchors = [] if len(attempts) > 1 and attempts[1][0] - cost < 6 else [r["id"] for r in refs]
+        scores.append((cost, item, anchors, dict(
+            id=item["id"], distance_mm=round(distance), appearance_gap=gap, cost=round(cost)
+        )))
+    scores.sort(key=lambda t: t[0])
+    evidence["options"] = [s[3] for s in scores[:4]]
+    if not scores:
+        evidence["reason"] = "no_geometric_support"
+        return None
+    if len(scores) > 1 and scores[1][0] - scores[0][0] < 20:
+        evidence["reason"] = "ambiguous_instances"
+        return None
+    _, winner, anchors, row = scores[0]
+    if op == "central" and row["distance_mm"] > winner["width_mm"]:
+        evidence["reason"] = "outside_center"
+        return None
+    evidence.update(status="candidate", reason="spatial_support", anchors=anchors)
+    return winner
+
+
+def resolve(engine, sensors, data):
+    """Compare current public observations. Preserve the original appearance ranking."""
+    words = data.get("language", {})
+    subject, destination = words.get("subject"), words.get("destination")
+    matches = data["matches"]
+    if not subject or "subject" not in matches or not hasattr(engine, "lookalikes"):
         return
-    matches["subject"] = _candidate(matches["subject"], scores[0][1])
-    matches["destination"] = _candidate(matches["destination"], receiver["id"])
+    info = relation(data.get("instruction", ""), subject)
+    regions = data["regions"]
+    source = _scores(matches["subject"])
+    goal = _scores(matches["destination"]) if destination and subject != destination and "destination" in matches else {}
+    if not source or max(source.values()) < 190:
+        return
+    singles = _segments(regions)
+    exemplar = max(source, key=source.get)
+    similar = engine.lookalikes(regions, exemplar)
+    if info and hasattr(engine, "instance_family"):
+        # A high-scoring isolated distractor need not resemble repeated
+        # instances. Compare distinct silhouettes before choosing a seed.
+        similar = engine.instance_family(regions, singles, source) or similar
+    receiver = _receiver(matches, singles, source, goal, similar) if goal else None
+    if not info:
+        return
+    op, terms = info
+    evidence = dict(relation=op, status="uncertain", reason="insufficient_instances",
+                    anchors=[], options=[])
+    data["spatial_evidence"] = evidence
+    if op in {"on", "inside", "in", "on top of"} and destination in terms:
+        evidence["reason"] = "ambiguous_role"
+        return
+    # A noun-only match cannot settle a required spatial qualifier. Keep
+    # the original ranking available for inspection, but never present its
+    # first row as a confirmed instance after an ambiguous comparison.
+    matches["subject"] = dict(
+        matches["subject"], status="uncertain", best_id=None, spatial=False
+    )
+    picks = [
+        r for r in singles if r is not receiver and r.get("grasp_hypotheses")
+        and r["id"] in similar and source.get(r["id"], 0) >= 190
+    ]
+    if op == "central" and len(picks) < 2:
+        picks = [
+            r for r in singles if r is not receiver and r.get("grasp_hypotheses")
+            and source.get(r["id"], 0) >= max(190, source[exemplar] - 18)
+            and source[r["id"]] >= goal.get(r["id"], 0)
+        ]
+    weak_family = len(picks) < 2
+    if weak_family:
+        if op not in {"near", "beside", "next to", "closest to"}:
+            return
+        # A partially hidden twin need not yield a second complete silhouette.
+        # Compare the visible alternatives only against a distinct, independently
+        # supported landmark. No generic proximity fallback for support or depth.
+        picks = [
+            r for r in singles if r is not receiver and r.get("grasp_hypotheses")
+            and source.get(r["id"], 0) >= max(190, source[exemplar] - 24)
+        ]
+        if len(picks) < 2:
+            return
+    groups = _landmarks(engine, sensors, regions, singles, terms, destination, receiver, goal, similar)
+    if not groups:
+        evidence["reason"] = "missing_anchor"
+        return
+    if weak_family:
+        groups.sort(key=lambda group: group[1])
+        if groups[0][1] > 6 or (len(groups) > 1 and groups[1][1] - groups[0][1] < 10):
+            evidence["reason"] = "ambiguous_anchor"
+            return
+        groups = groups[:1]
+        anchor = groups[0][0][0]
+        picks = [r for r in picks if r is not anchor]
+        if len(picks) < 2:
+            return
+    winner = _compare(op, picks, source, groups, evidence)
+    if winner is None:
+        return
+    if weak_family and evidence["options"][0]["distance_mm"] > winner["width_mm"] + anchor["width_mm"]:
+        evidence.update(status="uncertain", reason="distant_anchor", anchors=[])
+        return
+    matches["subject"] = _candidate(matches["subject"], winner["id"])
+    if receiver is not None:
+        matches["destination"] = _candidate(matches["destination"], receiver["id"])
     data["relation"] = op
 
 
