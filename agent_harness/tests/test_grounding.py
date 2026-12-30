@@ -36,6 +36,22 @@ def frame():
     )
 
 
+def test_high_start_uses_a_bounded_vertical_choice_before_a_horizontal_pick():
+    request = reason.public([], frame(), True)
+    data = request["view"]["data"]
+    data.update(xyz_mm=[0, 10, 555], execution={"skill": "open", "status": "reached"})
+    choices = g.actions(request)
+    assert choices["enter_workspace"]["args"] == dict(x=0, y=0, z=-165)
+    assert "open" not in choices and "grasp_7" not in choices
+    data["opening_mm"] = 28
+    assert "enter_workspace" not in g.actions(request)
+    data.update(opening_mm=80, xyz_mm=[0, 10, 701])
+    assert "enter_workspace" not in g.actions(request)
+    data["xyz_mm"] = [0, 10, 385]
+    assert "grasp_7" in g.actions(request)
+    assert "enter_workspace" not in g.actions(request)
+
+
 def test_free_mentions_require_visible_text():
     text = frame()["data"]["instruction"]
     assert g.queries(text, '{"subject":"the amber cog","destination":"shelf"}') == {
@@ -231,7 +247,7 @@ def test_disjoint_proposals_and_model_final_say():
             g.expand(stage, request, reply)
 
 
-def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks():
+def test_repeated_loaded_translation_requires_a_fresh_choice_on_stable_or_shrinking_gap():
     request = reason.public([], frame(), True)
     data = request["view"]["data"]
     data.update(opening_mm=8, identity={"status": "supported"},
@@ -248,6 +264,9 @@ def test_repeated_loaded_translation_requires_a_fresh_choice_only_if_gap_shrinks
     assert "release_7" in choices and "wait" in choices
     data["opening_mm"] = 10
     assert "move_x+" in g.actions(request)
+    request["history"][-1]["before"]["opening_mm"] = 10
+    assert "move_x+" not in g.actions(request, rejected=rejected)
+    assert rejected["move_x+"] == "repeated_loaded_move"
 
 
 @pytest.mark.parametrize("status", ["mismatch", "uncertain"])

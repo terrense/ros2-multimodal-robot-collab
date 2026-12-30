@@ -154,7 +154,8 @@ class Session:
             raise action
         if action is None:
             raise RuntimeError("RUA terminated without an action")
-        self.observer.remember(s, data, action)
+        region = self.model.contact_region(self.seq, action) if isinstance(self.model, LocalModel) else None
+        self.observer.remember(s, data, action, refined_region=region)
         self.log("dispatch", action=action)
         self.seq += 1
         self.low = mm(s)

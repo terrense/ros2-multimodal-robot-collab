@@ -58,6 +58,24 @@ def test_ambiguous_instance_preserves_initial_ranking():
     assert spatial.relation("grasp the disc between points", "disc") is None
 
 
+def test_receiver_does_not_depend_on_a_parsed_relation_or_multiple_picks():
+    data = frame("")
+    data["regions"][0]["grasp_hypotheses"] = []
+    spatial.resolve(Visual(), {}, data)
+    assert data["matches"]["destination"]["best_id"] == 3
+    assert data["matches"]["subject"]["status"] == "uncertain"
+
+
+def test_central_qualifier_and_support_need_independent_evidence():
+    data = frame("at the centre")
+    spatial.resolve(Visual(), {}, data)
+    assert data["matches"]["subject"]["best_id"] == 2
+    assert spatial.relation("pick a cog from the left drawer", "cog") is None
+    data = frame("on the lamp")
+    spatial.resolve(Visual(), {}, data)
+    assert "relation" not in data
+
+
 def test_offset_comes_from_grasp_and_requires_a_new_matching_surface():
     data = frame("near the lamp, please")
     ref = dict(data["regions"][2])

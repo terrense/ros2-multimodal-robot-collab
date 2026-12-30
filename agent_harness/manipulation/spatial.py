@@ -11,7 +11,13 @@ def relation(instruction, subject):
     head, found, tail = instruction.casefold().partition(subject.casefold())
     if not found or (head and head[-1].isalnum()):
         return None
-    qualifier = re.match(r"\s+(between|beside|next to|near|closest to)\s+(.+)", tail)
+    if re.match(
+        r"\s+(?:from|at|in) (?:the )?(?:(?:work(?:space|top)|table|surface) )?"
+        r"(?:cent(?:er|re)|middle)(?=\s+(?:and|then|onto|into|to|of the (?:workspace|table|surface)\b)|[.,]|$)",
+        tail,
+    ):
+        return "central", []
+    qualifier = re.match(r"\s+(between|beside|next to|near|closest to|on top of|on|inside)\s+(.+)", tail)
     if not qualifier:
         return None
     op, text = qualifier.groups()
@@ -51,13 +57,10 @@ def resolve(engine, sensors, data):
     words = data.get("language", {})
     relation_info = relation(data.get("instruction", ""), words.get("subject"))
     destination = words.get("destination")
-    if not relation_info or not destination or destination == words["subject"]:
+    if not words.get("subject") or not destination or destination == words["subject"]:
         return
     matches = data["matches"]
     if not {"subject", "destination"} <= matches.keys() or not hasattr(engine, "lookalikes"):
-        return
-    op, anchors = relation_info
-    if op == "between" and destination not in anchors:
         return
     regions = data["regions"]
     source = _scores(matches["subject"])
@@ -68,8 +71,6 @@ def resolve(engine, sensors, data):
     similar = engine.lookalikes(regions, exemplar)
     singles = _segments(regions)
     picks = [r for r in singles if r["id"] in similar and r.get("grasp_hypotheses")]
-    if len(picks) < 2:
-        return
     others = [r for r in singles if r["id"] not in similar]
     surfaces = [r for r in others if r.get("surface") and goal.get(r["id"], 0) >= 190]
     if not surfaces:
@@ -79,8 +80,23 @@ def resolve(engine, sensors, data):
         i = r["id"]
         return goal[i] - source[i]
 
-    receiver = max(surfaces, key=contrast)
+    surfaces.sort(key=contrast, reverse=True)
+    receiver = surfaces[0]
     if contrast(receiver) < 6:
+        return
+    # A receiving surface may be unambiguous even when the language
+    # contains no spatial qualifier or the pick itself cannot be resolved.
+    if (
+        matches["destination"]["status"] == "uncertain"
+        and (len(surfaces) == 1 or contrast(receiver) - contrast(surfaces[1]) >= 6)
+    ):
+        matches["destination"] = _candidate(matches["destination"], receiver["id"])
+    if not relation_info or len(picks) < 2:
+        return
+    op, anchors = relation_info
+    if op == "between" and destination not in anchors:
+        return
+    if op in {"on", "inside", "on top of"} and destination in anchors:
         return
     reference = next((term for term in anchors if term != destination), None)
     if reference:
@@ -98,7 +114,14 @@ def resolve(engine, sensors, data):
         costs = []
         for ref in refs:
             a, b = ref["xyz_mm"][:2]
-            if op == "between":
+            if op == "central":
+                # The public work frame is only an estimate of the scene centre.
+                distance = math.hypot(x, y)
+            elif op in {"on", "inside", "on top of"}:
+                distance = math.hypot(x - a, y - b)
+                if distance > 0.5 * ref["width_mm"]:
+                    continue
+            elif op == "between":
                 dx, dy = receiver["xyz_mm"][0] - a, receiver["xyz_mm"][1] - b
                 length = math.hypot(dx, dy)
                 if length < 40:

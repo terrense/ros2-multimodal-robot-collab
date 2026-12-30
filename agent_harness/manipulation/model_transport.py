@@ -7,7 +7,7 @@ import uuid
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from agent_harness.manipulation import grounding
+from agent_harness.manipulation import contact_proposal, grounding
 
 MAX_RESPONSE = 262144
 
@@ -36,6 +36,7 @@ class LocalModel:
         self.model = os.environ.get("RUA_MODEL_NAME", "Qwen2.5-3B-Instruct")
         self.log = log
         self.usage = usage
+        self._contact = None
 
     def call(self, stage, system, payload, schema):
         user = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
@@ -100,12 +101,46 @@ class LocalModel:
             instruction, self.call("language", *grounding.language_request(instruction))
         )
 
+    def _refine(self, data, result):
+        region = contact_proposal.opportunity(data)
+        if region is None:
+            return result
+        batch = json.loads(result)
+        options = batch["options"]
+        if len(options) == 3 and options[2]["skill"] != "grasp":
+            return result
+        raw = self.call("contact", *contact_proposal.describe(data, region))
+        try:
+            action = contact_proposal.resolve(data, raw, grounding.actions(data))
+        except ValueError as error:
+            self.log("contact_proposal", accepted=False, reason=str(error)[:80])
+            return result
+        # Preserve both planner choices. Only the optional visual slot can
+        # be filled by a new contact. It must also win the normal comparison.
+        self._contact = (data["view"], region["id"], action)
+        self.log("contact_proposal", accepted=True, region=region["id"])
+        return json.dumps(dict(options=[*options[:2], action]))
+
+    def contact_region(self, seq, action):
+        if self._contact is not None:
+            view, region, proposal = self._contact
+            if seq == view["seq"] and action == proposal:
+                return region
+        return None
+
     def transact(self, stage, data):
-        system, context, schema = grounding.prepare(stage, data)
+        refined = None
+        if stage == "proposal":
+            self._contact = None
+        elif stage == "selection" and self._contact is not None:
+            view, _, action = self._contact
+            if data["view"] is view and action in data["proposed"]:
+                refined = action
+        system, context, schema = grounding.prepare(stage, data, refined=refined)
         for attempt in range(2):
             response = self.call(stage, system, context, schema)
             try:
-                result = grounding.expand(stage, data, response)
+                result = grounding.expand(stage, data, response, refined=refined)
             except (ValueError, KeyError):
                 if attempt:
                     raise
@@ -119,5 +154,7 @@ class LocalModel:
                     candidates=context.get("actions"),
                     comparisons=context.get("estimates"),
                 )
+                if stage == "proposal" and os.getenv("RUA_CONTACT_REFINEMENT", "1") == "1":
+                    return self._refine(data, result)
                 return result
         raise RuntimeError("unreachable")
