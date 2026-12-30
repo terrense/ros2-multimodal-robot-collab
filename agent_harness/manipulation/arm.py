@@ -32,10 +32,13 @@ class Arm:
     OPEN_MM = 70
     CLOSE_SETTLE_STEPS = 5
 
-    def __init__(self, *, ramped_lift=False):
+    def __init__(self, *, ramped_lift=False, allow_press=False):
         if type(ramped_lift) is not bool:
             raise TypeError("ramped_lift must be a boolean")
+        if type(allow_press) is not bool:
+            raise TypeError("allow_press must be a boolean")
         self.ramped_lift = ramped_lift
+        self.allow_press = allow_press
         self.grip = -1
         self.contact_only = False
         self.yaw = 0
@@ -74,7 +77,9 @@ class Arm:
         )
 
     def _stage(self, s, stage, goal):
-        if stage in {"move", "raise"} and s.get("absolute_pose_servo") is True:
+        if (stage in {"move", "raise"} and s.get("absolute_pose_servo") is True) or (
+            self._report["skill"] == "press" and stage in {"raise", "retreat"}
+        ):
             # A translation in a calibrated pose interface has no implicit
             # wrist target. Do not sweep through the camera's line of sight.
             self._fixed_attitude = Rotation.from_quat(s["quat"])
@@ -109,11 +114,27 @@ class Arm:
             self._report["grip_changed"] |= self.grip != int(cmd[-1])
             self.grip = int(cmd[-1])
         s = yield cmd
+        if self._report["skill"] == "press" and not self._press_sample(s):
+            self._report["press_sensor_interrupted"] = True
+            if self._report["stage"] == "guard":
+                # The request was already rejected. Its single neutral tick
+                # has no next phase and must not consume another control.
+                return s
+            raise _Stop("blocked")
         self._read(s)
         # Count only fresh responses. A stage may recur after wrist correction.
         counts = self._report["stage_steps"]
         stage = self._report["stage"]
         counts[stage] = counts.get(stage, 0) + 1
+        if self._report["skill"] == "press":
+            if stage != "guard" and s.get("carried"):
+                raise _Stop("blocked")
+            if stage in {"close", "open"} and max(map(abs, self._report["error_mm"])) > 10:
+                raise _Stop("blocked")
+            if stage == "raise" and self._report["opening_mm"] < self.OPEN_MM:
+                raise _Stop("open_unconfirmed")
+            if stage in {"transit", "retreat"} and self._report["opening_mm"] > self.EMPTY_MM:
+                raise _Stop("close_unconfirmed")
         if self.contact_only and stage == "wait":
             gap = self._report["opening_mm"]
             if not self.EMPTY_MM < gap < self.OPEN_MM:
@@ -402,6 +423,10 @@ class Arm:
                     cmd[:6] *= ceiling / norm
                 brake -= 1
                 self._report["lift_brake_steps"] = self._report.get("lift_brake_steps", 0) + 1
+            if stage == "retreat" and self._report["skill"] == "press":
+                # Withdraw vertically before any further horizontal motion.
+                cmd[:6] = 0
+                cmd[2] = np.clip(dp[2] * 16, 0, 0.28)
             s = yield from self._send(cmd)
 
     def keep(self, s, n, *, grip=None):
@@ -461,9 +486,140 @@ class Arm:
             raise _Stop("open_unconfirmed")
         return s
 
+    @staticmethod
+    def _press_sample(s):
+        """Require a complete, finite pose and aperture before another stroke."""
+        try:
+            p, q = np.asarray(s["pos"], float), np.asarray(s["quat"], float)
+            gap = float(s["opening"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            p.shape == (3,) and q.shape == (4,) and np.isfinite(p).all()
+            and abs(np.linalg.norm(q) - 1) <= 0.001 and 0 <= gap <= 0.100
+        )
+
+    def _press_down(self, s, goal, reserve, cap):
+        """Bound the final stroke and keep time for a vertical retreat.
+
+        No force or contact sensor is assumed. A stall above the requested
+        height is a blockage, even if a compliant surface might have moved.
+        """
+        self._stage(s, "descend", goal)
+        best = previous = float(s["pos"][2])
+        stagnant = settled = 0
+        for tick in range(cap + 1):
+            z = float(s["pos"][2])
+            dz = z - goal[2]
+            if dz <= 0.040 and self._report["stage"] != "press":
+                self._stage(s, "press", goal)
+            if self._report["opening_mm"] > self.EMPTY_MM:
+                return s, "close_unconfirmed"
+            if (
+                dz < -0.002 or np.linalg.norm(goal[:2] - s["pos"][:2]) > self.XY_TOL
+                or np.linalg.norm(self._orientation_error(s)) > self.ROT_TOL
+            ):
+                return s, "blocked"
+            if dz <= 0.002:
+                settled = settled + 1 if abs(previous - z) <= 0.001 else 0
+                if settled >= 2:
+                    return s, "reached"
+            else:
+                settled = 0
+                if best - z >= 0.0005:
+                    best, stagnant = z, 0
+                elif tick:
+                    stagnant += 1
+                    if stagnant >= self.STALL_STEPS:
+                        return s, "blocked"
+            if tick == cap:
+                return s, "timeout"
+            if self._left() <= reserve:
+                return s, "insufficient_budget"
+            # On the nominal 50 mm OSC scale, at most 10 mm per tick far
+            # from the surface, 3 mm nearby and 1.5 mm in the last 10 mm.
+            limit = 0.20 if dz > 0.040 else 0.06 if dz > 0.010 else 0.03
+            down = min(limit, dz * 16) if dz > 0.002 else 0.0
+            if previous - z > 0.075 * limit:
+                down = 0.0
+            previous = z
+            s = yield from self._send(np.array([0., 0., -down, 0., 0., 0., 1.]))
+
+    def _press(self, s, args):
+        """Simulation-only empty-jaw stroke. Completion is a pose measurement."""
+        from .protocol import BOUNDS
+
+        if (
+            not self.allow_press or self.contact_only or self.grip > 0
+            or self._report["opening_mm"] < self.OPEN_MM or s.get("carried")
+        ):
+            raise _Stop("blocked")
+        bounds = BOUNDS["press"]
+        if set(args) != set(bounds) or any(
+            type(args[k]) is not int or not lo <= args[k] <= hi for k, (lo, hi) in bounds.items()
+        ):
+            raise _Stop("out_of_bounds")
+        start = np.asarray(s["pos"], float)
+        try:
+            goal = locate(args["u"], args["v"], args["height"])
+        except ValueError as exc:
+            raise _Stop("out_of_bounds") from exc
+        if goal[2] >= rig.CAM[2]:
+            raise _Stop("out_of_bounds")
+        self._stage(s, "guard", goal)
+        self._check_bounds(start)
+        self._check_bounds(goal)
+        if any(
+            not lo + 58 <= 1000 * p <= hi - 58
+            for p, (lo, hi) in zip(goal[:2], rig.LIMITS[:2], strict=True)
+        ):
+            raise _Stop("out_of_bounds")
+        travel = max(216, _millimetres(start)[2], args["height"] + 90)
+        hover = np.r_[goal[:2], travel / 1000]
+        self._check_bounds(hover)
+        estimate = feedback.lower_bound(dict(xyz_mm=_millimetres(start)), dict(skill="press", args=args))
+        self._report.update(estimated_steps=estimate, press_target_mm=_millimetres(goal))
+        if self._budget is None:
+            raise _Stop("insufficient_budget")
+        self._require(estimate)
+        dz = travel - args["height"]
+        retreat = 12 + (dz + 4) // 5
+        descent = 20 + (dz - 40 + 9) // 10
+        reserve = retreat + 14
+        if travel - _millimetres(start)[2] > 6:
+            high = np.r_[start[:2], travel / 1000]
+            s = yield from self.target(s, high, stage="raise", grip=-1, reserve=13+descent+reserve)
+        # No lateral travel with a possible load. A plateau above the empty
+        # threshold may be an obstruction even if the close command ended.
+        self._require(13 + descent + reserve)
+        s = yield from self._jaw(s, True, 13)
+        gaps = self._report["jaw"]["samples_mm"][-3:]
+        self._report["press_close_mm"] = gaps
+        if max(gaps) > self.EMPTY_MM or max(gaps) - min(gaps) > 2:
+            raise _Stop("close_unconfirmed")
+        if abs(s["pos"][2] - hover[2]) > 0.010:
+            raise _Stop("blocked")
+        self.yaw = args["yaw"]
+        limit = max(36, 2 * self._travel_steps(s["pos"], hover) + 8)
+        s = yield from self.target(s, hover, limit, stage="transit", grip=1, reserve=descent+reserve)
+        s, result = yield from self._press_down(s, goal, reserve, 3 * descent)
+        self._report.update(press_status=result, press_stop_mm=_millimetres(s["pos"]))
+        if result == "close_unconfirmed":
+            # A reopened jaw invalidates the unloaded withdrawal assumption.
+            raise _Stop(result)
+        high = np.r_[s["pos"][:2], hover[2]]
+        s = yield from self.target(s, high, retreat, stage="retreat", reserve=14, grip=1)
+        self._report["press_retracted"] = True
+        yield from self._jaw(s, False, 14)
+        if result != "reached":
+            raise _Stop(result)
+
     def _plan(self, s, name, a):
         source = s
         start = np.asarray(s["pos"])
+        if name == "press":
+            yield from self._press(s, a)
+            return
         if self.contact_only:
             if not self.EMPTY_MM < self._report["opening_mm"] < self.OPEN_MM:
                 self.contact_only = False
@@ -657,9 +813,16 @@ class Arm:
             grip_changed=False,
             stage_steps={},
         )
+        if action["skill"] == "press" and not self._press_sample(s):
+            self._report.update(status="blocked", press_sensor_interrupted=True)
+            raise ValueError("press requires a fresh complete wrist sample")
         self._stage(s, "guard", s["pos"])
         try:
             yield from self._plan(s, action["skill"], action["args"])
+        except GeneratorExit:
+            if action["skill"] == "press":
+                self._report.update(status="blocked", press_interrupted=True)
+            raise
         except _Stop as stopped:
             if self._report.get("transport_gap_lost"):
                 self.contact_only = False

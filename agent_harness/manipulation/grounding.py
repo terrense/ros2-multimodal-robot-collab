@@ -416,6 +416,12 @@ def actions(request, *, rejected=None):
                             "shrinking_load_gap" if fragile else
                             "repeated_loaded_move" if carrying else "repeated_open_probe"
                         )
+    if memory is not None and feedback.displaced_subject(request):
+        for name, action in list(allowed.items()):
+            if action["skill"] != "wait" and name != "move_z+":
+                del allowed[name]
+                if rejected is not None:
+                    rejected[name] = "inspect_displaced_subject"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
@@ -446,6 +452,8 @@ def recovery_hint(request):
         return None
     if request["memory"].get("observed_open_start"):
         return "Two full-open samples above the workspace. Only vertical entry can reach a hover."
+    if feedback.displaced_subject(request):
+        return "The hand may cover the target. Raise vertically to reacquire it before changing sites."
     if direction := compact.stationary_move(request):
         return f"No progress along {direction} mm. Change direction before retrying."
     if request["memory"].get("vertical_stops"):

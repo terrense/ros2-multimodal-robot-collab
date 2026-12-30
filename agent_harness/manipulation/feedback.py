@@ -260,6 +260,44 @@ def lost_grasp_view(request):
     return dict(xy=last["target_mm"][:2], yaw=history[-1]["action"]["args"]["yaw"])
 
 
+def displaced_subject(request):
+    """One fresh view after an ambiguous, failed descent with no jaw change.
+
+    A low hand may cover the subject. When both language roles switch to the
+    same distant RGB patch, first uncover the current site. Do not infer that
+    the object is static, or carry the current image ID to another frame.
+    """
+    d = request["view"]["data"]
+    receipt = d.get("execution") or {}
+    history = request.get("history", [])
+    if (
+        not history or history[-1]["action"]["skill"] != "grasp"
+        or receipt.get("skill") != "grasp" or receipt.get("stage") != "descend"
+        or receipt.get("status") != "blocked" or receipt.get("grip_changed") is not False
+        or receipt.get("track_start_tick") is not None or d.get("carried")
+        or d.get("opening_mm", 0) < 70 or receipt.get("opening_mm") != d["opening_mm"]
+        or (d.get("identity") or {}).get("status") != "uncertain"
+        or (receipt.get("actual_mm") != d.get("xyz_mm")) or not receipt.get("target_mm")
+    ):
+        return False
+    hand, target = d["xyz_mm"], receipt["target_mm"]
+    if hand[2] >= 180 or dist(hand[:2], target[:2]) > 10 or hand[2] - target[2] < 10:
+        return False
+    roles = d.get("matches", {})
+    subject, receiver = (roles.get(k, {}) for k in ("subject", "destination"))
+    if (
+        subject.get("status") != "candidate" or receiver.get("status") != "candidate"
+        or subject.get("best_id") != receiver.get("best_id")
+    ):
+        return False
+    return any(
+        r["id"] == subject["best_id"] and not r.get("depth_contact")
+        and r.get("stereo_confidence", 0) < 45
+        and dist(r["xyz_mm"][:2], target[:2]) > max(100, r["width_mm"])
+        for r in d["regions"]
+    )
+
+
 def repeats_stall(request, action):
     """A wrist-angle change alone does not change the horizontal approach."""
     if action["skill"] != "grasp":
@@ -322,12 +360,20 @@ def outside(data, act):
         )
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
-    elif skill in ("grasp", "release"):
-        # Both skills require a horizontal hover no lower than the
+    elif skill in ("grasp", "release", "press"):
+        # These skills require a horizontal hover no lower than the
         # measured start. Do not offer a transit the arm has to reject.
         if "xyz_mm" in data and data["xyz_mm"][2] > rig.LIMITS[2][1]:
             return True
         goal = rig.locate_mm(a["u"], a["v"], a["height"])
+        if skill == "press":
+            return not 26 <= a["height"] <= 190 or any(
+                not lo + 58 <= p <= hi - 58
+                for p, (lo, hi) in zip(goal[:2], rig.LIMITS[:2], strict=True)
+            ) or any(
+                not lo <= p <= hi
+                for p, (lo, hi) in zip(data["xyz_mm"], rig.LIMITS, strict=True)
+            )
         goal[2] = max(21, goal[2]) if skill == "grasp" else goal[2] + a["clearance"]
         if skill == "grasp" and any(
             p - rig.XY_TOL_MM < lo or p + rig.XY_TOL_MM > hi
@@ -378,6 +424,15 @@ def lower_bound(data, act):
         return 2 + ceil(max(map(abs, args.values())) / 20)
     x, y, z = rig.locate_mm(args["u"], args["v"], args["height"])
     start = data["xyz_mm"]
+    if skill == "press":
+        travel = max(216, start[2], z + 90)
+        rise = travel - start[2]
+        reach = max(abs(x - start[0]), abs(y - start[1]))
+        dz = travel - z
+        approach = (2 + ceil(rise / 20) if rise > 6 else 0) + 2 + ceil(reach / 20)
+        descent = 6 + ceil((dz - 40) / 10) + 14
+        retreat = 12 + ceil(dz / 5)
+        return approach + 13 + descent + retreat + 14
     dz = max(21, z) if skill == "grasp" else z + args["clearance"]
     travel = max(216, z + 90, dz, start[2])
 

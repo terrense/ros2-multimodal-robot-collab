@@ -246,3 +246,25 @@ The design draws on the [RPent primitive interface](https://rpent.readthedocs.io
 [uni-robot-agent sensor checks](../../docs/UNI_AUDIT.md). It implements
 local feedback and validation rules in RUA. It does not execute downloaded
 task recipes or a second agent.
+
+## Simulation-only vertical contact
+
+Set `RUA_SIM_PRESS=1` on a local simulated metric session to offer a
+vertical press. The default arm rejects this operation. The language
+model distinguishes downward contact from a lateral push, compares
+physical effects with inspection and other tools, and chooses the action.
+A wide object's rim grasp and surface center are separate contact sites.
+
+The surface must have a unique image association. Registered depth
+requires a measured top. Without depth, a current subject match and a
+stereo or monocular height estimate are required. The latter is a
+hypothesis. The controller checks clearance, closes at height, requires
+three stable empty readings and keeps a budget for retraction and
+reopening. A reached pose does not prove contact or task success.
+Neither simulation scores nor object IDs are inputs to these checks.
+
+After an open-hand descent stalls near the requested site, a new distant
+region matching both subject and receiver can indicate self-occlusion.
+With uncertain identity and no confirming metric evidence, this frame
+offers vertical retreat and observation before a new lateral approach.
+Fresh evidence on the next decision supersedes the temporary restriction.

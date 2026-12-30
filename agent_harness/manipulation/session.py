@@ -95,7 +95,8 @@ class Session:
         self.focus = focus.TransferFocus(instruction)
         self.probe = VisibilityProbe() if allow_visibility_probe else None
         self.camera = CameraRecovery() if allow_camera_recovery else None
-        self.arm = Arm(ramped_lift=ramped_lift)
+        self.sim_press = os.getenv("RUA_SIM_PRESS") == "1"
+        self.arm = Arm(ramped_lift=ramped_lift, allow_press=self.sim_press)
         self.arm_layout = None
         self.excluded = ExcludedContact()
         self.motion = None
@@ -136,6 +137,8 @@ class Session:
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
         )
+        if self.sim_press:
+            data["sim_press"] = True
         if self.low is not None:
             data.update(
                 execution=self.arm.receipt(),

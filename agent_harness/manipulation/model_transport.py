@@ -133,6 +133,13 @@ class LocalModel:
             "operation": {"type": "string", "enum": ["lift", "pull", "push", "rotate", "other"]},
             **schema["properties"],
         }
+        if os.getenv("RUA_SIM_PRESS") == "1":
+            prompt += (
+                ' Use "press" only for pushing down on the top of a surface. '
+                'Use "push" for sliding sideways. The contact point on the subject '
+                'is not a separate destination.'
+            )
+            schema["properties"]["operation"]["enum"].append("press")
         schema["required"].insert(0, "operation")
         result = protocol.parse(self.call("language", prompt, text, schema))
         if not isinstance(result, dict):

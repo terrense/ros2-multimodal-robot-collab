@@ -16,7 +16,7 @@ def _xyz(args):
 
 
 def _site(action):
-    return _xyz(action["args"]) if action["skill"] in {"grasp", "release"} else None
+    return _xyz(action["args"]) if action["skill"] in {"grasp", "release", "press"} else None
 
 
 def _match(data, role):
@@ -46,7 +46,7 @@ def _retry_distance(data, action):
 def _cross_reach(data, action):
     """Compare horizontal reach from the two mounts without claiming full IK."""
     layout = data.get("arm_layout")
-    if not layout or action["skill"] not in {"grasp", "release"}:
+    if not layout or action["skill"] not in {"grasp", "release", "press"}:
         return 0
     bases = layout["bases_mm"]
     pos = _site(action)[:2]
@@ -122,6 +122,59 @@ def _schema(names):
     }
 
 
+def _press(request, rid, base):
+    """Offer the top of a unique observed patch, never a lateral push or a rim."""
+    from .recovery import _region
+
+    d = request["view"]["data"]
+    if (
+        d.get("sim_press") is not True or d.get("language", {}).get("intent") != "press"
+        or d["opening_mm"] < 70 or d.get("carried")
+        or (d.get("execution") or {}).get("contact_only")
+        or compact.hold_state(d) != "unconfirmed"
+        or (d.get("identity") or {}).get("status") == "supported"
+        or _match(d, "subject") not in (None, rid)
+    ):
+        return None
+    r, count = _region(d, base["args"])
+    if (
+        count != 1 or not r or r["id"] != rid or r.get("label_conflict")
+        or r.get("finger_obstacle") or r["width_mm"] < 14
+        or r.get("split") or r.get("kind") == "elongated"
+    ):
+        return None
+    # A broad silhouette can have only edge pinches. A vertical press uses
+    # the center of the observed surface, not one of the opposing rim sites.
+    args = dict(u=r["u"], v=r["v"], height=max(26, r["z_hint_mm"]), yaw=base["args"]["yaw"])
+    if d.get("depth_available"):
+        if base["args"] != r.get("depth_contact") or not 26 <= r.get("depth_top_mm", 0) <= 190:
+            return None
+        from .vision import project
+
+        x, y, _ = _xyz(base["args"])
+        z = r["depth_top_mm"]
+        u, v = project((x / 1000, y / 1000, z / 1000), 999)
+        if not 0 <= u <= 999 or not 0 <= v <= 999:
+            return None
+        args.update(u=u, v=v, height=z)
+    elif _match(d, "subject") != rid:
+        return None
+    elif r.get("stereo_confidence", 0) >= 45:
+        args["height"] = r["stereo_top_mm"]
+    if not 26 <= args["height"] <= 190:
+        return None
+    nearest, overlap = _region(d, args)
+    if nearest is not r or overlap != 1:
+        return None
+    press = dict(skill="press", args=args)
+    if (
+        feedback.outside(d, press) or feedback.lower_bound(d, press) > d["remaining"]
+        or compact.suppress(press, d, request["memory"]["failures"])
+    ):
+        return None
+    return press
+
+
 def _anchors(request):
     d = request["view"]["data"]
     allowed = grounding.actions(request)
@@ -156,7 +209,12 @@ def _anchors(request):
         if region is not None and action["skill"] == "grasp":
             pinch = {"skill": "grasp", "args": dict(action["args"], lift=0)}
             anchors.setdefault(f"pinch_{region}", (region, pinch))
-    if any(a["skill"] == "move" for a in allowed.values()) and "enter_workspace" not in anchors:
+            if press := _press(request, region, action):
+                anchors.setdefault(f"press_{region}", (region, press))
+    if (
+        any(a["skill"] == "move" for a in allowed.values())
+        and "enter_workspace" not in anchors and not feedback.displaced_subject(request)
+    ):
         anchors["translate"] = (None, {"skill": "move", "args": dict(x=0, y=0, z=0)})
         turn = {"skill": "turn", "args": {"dyaw": 0}}
         if (
@@ -196,7 +254,7 @@ def context(request, anchors):
         "anchors": {
             k: _description(a, region)
             for k, (region, a) in anchors.items()
-            if a["skill"] in {"grasp", "release"} or k == "enter_workspace"
+            if a["skill"] in {"grasp", "release", "press"} or k == "enter_workspace"
         },
         "tools": list(anchors),
     }
@@ -388,6 +446,13 @@ def propose(model, request):
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    presses = [pair for pair in anchors.values() if pair[1]["skill"] == "press"]
+    if presses:
+        prompt += (
+            " To press down on a top surface, use press with zero offsets. "
+            "The empty hand closes at clearance, descends and withdraws. "
+            "A pinch would squeeze the sides instead."
+        )
     if "avoid_directions_that_hid_fingers_mm" in info:
         prompt += " Fingers went out of view. Choose a different direction or inspect from here."
     if "grasp_view_lost" in info:
@@ -447,11 +512,21 @@ def propose(model, request):
                 " Avoid repeating a failed contact. Inspect when uncertain."
             )
     options, ids = [first], [rid]
+    if presses and first["skill"] != "press":
+        press_id, alternative = presses[0]
+        options.append(alternative)
+        ids.append(press_id)
+    if presses and first["skill"] != "wait":
+        # Compare contact with a fresh observation, not just two slightly
+        # different gripper angles on a surface wider than the open hand.
+        if dwell := next((a for _, a in ordered if a["skill"] == "wait"), None):
+            options.append(dwell)
+            ids.append(None)
     origin = "anchor" if any(a == first for _, a in ordered) else "metric"
     d = request["view"]["data"]
     # Keep the autonomous contact mechanism available even with no pick slot.
     region = None if contact_only else contact_proposal.opportunity(request)
-    if region and origin == "anchor" and model.refine_enabled:
+    if region and origin == "anchor" and model.refine_enabled and len(options) < 3:
         raw = model.call("contact", *contact_proposal.describe(request, region))
         try:
             extra = contact_proposal.resolve(request, raw, dict(ordered))
@@ -463,7 +538,7 @@ def propose(model, request):
             model.log("contact_proposal", accepted=True, region=region["id"])
     # Several wrist angles on one silhouette can fill the shortlist. Keep
     # both model proposals and expose an independent, already checked probe.
-    if "recovery" in info and first["skill"] != "move":
+    if "recovery" in info and first["skill"] != "move" and len(options) < 3:
         choices = dict(ordered)
         if probe := grounding.recovery_option(request, choices):
             options.append(choices[probe])
@@ -536,7 +611,7 @@ def select(model, request, plan):
     items = []
     for i, (a, rid) in enumerate(zip(plan.options, plan.ids, strict=True)):
         item = _description(a, rid)
-        if d.get("arm_layout") and a["skill"] in {"grasp", "release"}:
+        if d.get("arm_layout") and a["skill"] in {"grasp", "release", "press"}:
             item["extra_reach_mm"] = _cross_reach(d, a)
         if branches:
             b = branches[i]
@@ -550,6 +625,9 @@ def select(model, request, plan):
                 item["repeats_contact"] = feedback.similar_contact(misses, a)
             pose = {k: v for k, v in a["args"].items() if k != "lift"}
             item["depth_measured"] = any(pose == r.get("depth_contact") for r in d["regions"])
+        if a["skill"] == "press":
+            item["matches_subject"] = rid is not None and rid == _match(d, "subject")
+            item["contact_axis"] = "down_then_retract"
         if a["skill"] == "release":
             item["matches_receiver"] = rid is not None and rid == _match(d, "destination")
         items.append(item)
@@ -561,6 +639,7 @@ def select(model, request, plan):
         negative = item.get("fit", 0) < 0
         return (
             (negative, repeated) if misses else (repeated, negative),
+            d.get("language", {}).get("intent") == "press" and item["skill"] != "press",
             not item.get("depth_measured"),
             not item.get("matches_receiver"),
             not item.get("matches_subject"),
@@ -594,15 +673,27 @@ def select(model, request, plan):
         required=["choice"],
         properties={"choice": {"type": "string", "enum": list(labels)}},
     )
-    raw = model.call(
-        "selection",
+    question = (
         "Independently choose the most plausible useful motion. Negative fit warns "
         "of infeasibility. Avoid repeating a failed site. Inspect when identity is unclear. "
         "For attached parts choose auto_lift=false and manipulate in place. "
-        "Transport a loose load to the receiver. Output the letter only in JSON.",
-        payload,
-        schema,
+        "Transport a loose load to the receiver. Output the letter only in JSON."
     )
+    if any(a["skill"] == "press" for a in items):
+        effects = {
+            "press": "push downward on the visible center and retract",
+            "grasp": "squeeze from opposite sides",
+            "wait": "inspect without touching",
+        }
+        for item in items:
+            item["effect"] = effects.get(item["skill"], "reposition")
+        question = (
+            "Choose the effect needed by the instruction. A press pushes down on the surface. "
+            "Grasp closes from the sides and cannot push the center down. "
+            "If no safe contact matches the goal, inspect or reposition. "
+            "Prefer a matching subject and nonnegative fit. Output the letter only in JSON."
+        )
+    raw = model.call("selection", question, payload, schema)
     answer = protocol.parse(raw)
     if (
         not isinstance(answer, dict)
