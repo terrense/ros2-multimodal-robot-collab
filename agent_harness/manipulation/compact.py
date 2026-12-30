@@ -131,11 +131,16 @@ def stationary_move(request):
 
 def repeats_direction(request, action):
     """Catch a rescaled failed translation, including a metric tool alias."""
-    if action["skill"] != "move" or not (old := stationary_move(request)):
+    if action["skill"] != "move":
         return False
     new = [action["args"][axis] for axis in "xyz"]
-    dot = sum(x * y for x, y in zip(old, new, strict=True))
-    return dot > 0.94 * math.hypot(*old) * math.hypot(*new)
+    blocked = list((request.get("memory") or {}).get("lost_camera_directions_mm", []))
+    if old := stationary_move(request):
+        blocked.append(old)
+    return any(
+        sum(x * y for x, y in zip(old, new, strict=True)) > 0.94 * math.hypot(*old) * math.hypot(*new)
+        for old in blocked
+    )
 
 
 def suppress(action, data, failures):

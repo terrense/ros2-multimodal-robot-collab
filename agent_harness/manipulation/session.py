@@ -174,10 +174,27 @@ class Session:
         )
         return data
 
+    def _initial_arm(self, s, phrases):
+        """Inspect the common view without priming the selected wrist's history."""
+        from .arm_choice import choose
+
+        if self.seq or self.low is not None or self.motion is not None:
+            raise RuntimeError("arm selection is restricted to the initial observation")
+        preview, _ = rgb.observe(s)
+        preview.update(instruction=self.instruction, opening_mm=round(1000 * s["opening"]))
+        grounding.Observer(self.engine, phrases).enrich(s, preview)
+        decision = choose(s, preview)
+        if decision["selected"] != decision["initial"]:
+            s = s["select_arm"](decision["selected"])
+        self.log("arm_selection", **decision)
+        return s
+
     def _decide(self, s):
         if self.observer is None:
             phrases = self.model.phrases(self.instruction)
             self.log("queries", phrases=phrases)
+            if "arm_options" in s:
+                s = self._initial_arm(s, phrases)
             self.observer = grounding.Observer(self.engine, phrases)
             context = contextvars.copy_context()
             self.thread = threading.Thread(target=context.run, args=(self._run,), daemon=True)

@@ -113,6 +113,13 @@ class CameraRecovery:
         self.ticks = 0
         self.confirming = None
         self.retreated = False
+        self._trail = []
+        self._restored = False
+        self._origin = None
+        self._extra = False
+        self._travel = np.zeros(2)
+        self._measured = np.zeros(2)
+        self._last = None
 
     @staticmethod
     def _pose(s):
@@ -135,32 +142,92 @@ class CameraRecovery:
     def remember(self, s, cmd):
         if not self.ticks and s.get("opening") is not None:
             pos, rot = self._pose(s)
+            # Only consecutive recoveries preserve a witnessed segment. Even
+            # one ordinary intervening motion might have introduced a corner.
+            if self.anchor is not None or cmd[-1] > 0:
+                self._trail.clear()
             self.anchor = pos, rot, self._visible(s), int(cmd[-1])
+
+    @staticmethod
+    def _along(offset, motion):
+        # The shorter segment must lie on the measured outbound path.
+        length = np.linalg.norm(motion)
+        if not 0.004 <= length <= 0.030:
+            return False
+        unit = motion / length
+        distance = np.dot(offset, unit)
+        return 0.004 <= distance <= length and np.linalg.norm(offset - distance * unit) <= 0.001
+
+    def _previous(self, p, r):
+        """One more measured waypoint, only after reaching the newest one."""
+        if len(self._trail) < 2 or not self.retreated or self.ticks > self.LIMIT - 3:
+            return None
+        start, initial, gap, _ = self.anchor
+        old, via = self._trail[-2:]
+        if len(self._trail) == 3 and np.linalg.norm(start - old[0]) <= 0.001:
+            # A separate excursion returned to the same verified waypoint.
+            old, via = self._trail[:2]
+        tip, attitude, opening, _ = old
+        joint, middle, _, lost = via
+        if (
+            max(np.linalg.norm(joint - p), np.linalg.norm(joint - start)) > 0.001
+            or abs(opening - gap) > 0.003
+            or max((rot * r.inv()).magnitude() for rot in (initial, middle, attitude)) > 0.008
+            or not self._along(joint - tip, lost - tip)
+            or not self._along(start - tip, self._origin - start)
+            or np.linalg.norm(tip - p) > 0.010
+        ):
+            return None
+        VisibilityProbe._point(tip)
+        return tip, attitude
 
     def step(self, s, receipt):
         """Return a neutral or retracing control, or None to resume a fresh frame."""
         if self.anchor is None:
             raise ValueError("missing confirmed camera pose")
         p, r = self._pose(s)
+        if not self.ticks:
+            self._origin = p
+        if self._last is not None:
+            prev, rot = self._last
+            self._measured += (np.linalg.norm(p - prev), (r * rot.inv()).magnitude())
+        self._last = p, r
+        start, initial, opening, drive = self.anchor
+        free = (
+            opening >= 0.070 and drive <= 0
+            and receipt.get("skill") in {"grasp", "move"}
+            and receipt.get("stage") in {"transit", "move", "raise"}
+            and min(start[2], p[2]) >= 0.18
+        )
+        # Drop older waypoints after any off-axis excursion during this
+        # retrace. Maintaining the ordinary last-pose hold is still possible.
+        path = self._origin - start
+        progress = np.clip(np.dot(p - start, path) / max(np.dot(path, path), 1e-12), 0, 1)
+        if (not free or np.linalg.norm(p - start - progress * path) > 0.001
+                or (initial * r.inv()).magnitude() > 0.008):
+            self._trail.clear()
         cmd = np.zeros(7)
         if s["opening"] is not None:
             gap = self._visible(s)
             if self.confirming is not None and abs(gap - self.confirming) <= 0.003:
+                first, rot = self._candidate
+                if (
+                    free and self.retreated and not self._extra
+                    and min(gap, self.confirming) >= 0.070 and first[2] >= 0.18
+                    and np.linalg.norm(first - p) <= 0.001
+                    and (rot * r.inv()).magnitude() <= 0.008
+                ):
+                    VisibilityProbe._point(p)
+                    self._trail = self._trail[-2:] + [(p, r, gap, self._origin)]
+                    self._restored = True
                 return None
             self.confirming = gap
+            self._candidate = p, r
         else:
             if s.get("opening_source") != "occluded":
                 raise ValueError("unknown aperture source")
             self.confirming = None
-            start, initial, gap, drive = self.anchor
-            # With a possible load or near the table, only preserve setpoints.
-            # Retrace at most the last observed high, open-handed free motion.
-            if (
-                self.ticks >= 1 and gap >= 0.070 and drive <= 0
-                and receipt.get("skill") in {"grasp", "move"}
-                and receipt.get("stage") in {"transit", "move", "raise"}
-                and min(start[2], p[2]) >= 0.18
-            ):
+            if self.ticks >= 1 and free and not self._extra:
                 dp = start - p
                 dr = (initial * r.inv()).as_rotvec()
                 d, a = float(np.linalg.norm(dp)), float(np.linalg.norm(dr))
@@ -168,15 +235,28 @@ class CameraRecovery:
                     raise ValueError("excessive displacement while occluded")
                 for point in (start, p):
                     VisibilityProbe._point(point)
+                if d <= 0.001 and a <= 0.008:
+                    waypoint = self._previous(p, r)
+                    if waypoint is not None:
+                        dp = waypoint[0] - p
+                        dr = (waypoint[1] * r.inv()).as_rotvec()
+                        d, a = np.linalg.norm(dp), np.linalg.norm(dr)
+                        self._extra = True
                 if d > 0.001 or a > 0.008:
                     fraction = min(1.0, 0.010 / max(d, 1e-8), 0.055 / max(a, 1e-8))
-                    cmd[:3] = dp * fraction / 0.05
-                    cmd[3:6] = dr * fraction / 0.3
-                    self.retreated = True
+                    delta = np.array([d, a]) * fraction
+                    total = np.maximum(self._travel, self._measured) + delta
+                    if total[0] <= 0.03000001 and total[1] <= 0.15000001:
+                        self._travel += delta
+                        cmd[:3] = dp * fraction / 0.05
+                        cmd[3:6] = dr * fraction / 0.3
+                        self.retreated = True
         if self.ticks >= self.LIMIT:
             raise ValueError("visual recovery exhausted")
         self.ticks += 1
         return cmd
 
     def clear(self):
+        trail = self._trail if self._restored else []
         self.__init__()
+        self._trail = trail

@@ -322,11 +322,12 @@ def refine(s, xyz, *, source=None):
     if s["images"][1].shape != (256, 256, 3):
         return xyz
     if source is not None:
-        from .stereo import refine_cap
+        from .stereo import refine_center
 
-        corrected = refine_cap(source, s, xyz)
-        if corrected is not None:
-            return corrected
+        # A failed two-view check must not fall through to a wrist-only blob
+        # that may belong to a neighbour. Keep the original contact instead.
+        corrected = refine_center(source, s, xyz)
+        return xyz if corrected is None else corrected
     x, y, z = xyz
     top = np.array([x, y, 2 * z])
     cx, cy = wrist_view(s, top)

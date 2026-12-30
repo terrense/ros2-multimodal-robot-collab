@@ -5,6 +5,26 @@ from math import ceil, cos, dist, radians, sin
 from . import rig
 
 
+def occluded_directions(history, frame):
+    """Remember only short, local open-hand view losses after verified retraces."""
+    directions = []
+    current = frame["data"]
+    for i in range(len(history) - 1, max(-1, len(history) - 4), -1):
+        action = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        motion = after.get("execution") or {}
+        if (
+            action["skill"] != "move" or motion.get("skill") != "move"
+            or motion.get("status") != "blocked" or not motion.get("visibility_retreat")
+            or motion.get("grip_changed") is not False or after.get("opening_mm", 0) < 70
+            or after.get("xyz_mm") != motion.get("actual_mm") or not after.get("xyz_mm")
+            or dist(after["xyz_mm"], current["xyz_mm"]) > 40
+        ):
+            break
+        directions.append([action["args"][axis] for axis in "xyz"])
+    return directions
+
+
 def repeated_descents(history, frame):
     """Find independent, aligned vertical stops in the current open-jaw run."""
     attempts = []

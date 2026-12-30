@@ -195,6 +195,8 @@ def context(request, anchors):
         info["stalled_hover_xy_mm"] = missed
     if stops := request["memory"].get("vertical_stops"):
         info["vertical_stops"] = stops
+    if blind := request["memory"].get("lost_camera_directions_mm"):
+        info["avoid_directions_that_hid_fingers_mm"] = blind
     if misses := feedback.recent_misses(request):
         info["recent_contacts_without_load"] = misses
         for name, entry in info["anchors"].items():
@@ -364,6 +366,8 @@ def propose(model, request):
         "Do not retry a blocked pose. A visual hint can be wrong."
     )
     info = context(request, anchors)
+    if "avoid_directions_that_hid_fingers_mm" in info:
+        prompt += " Fingers went out of view. Choose a different direction or inspect from here."
     contact_only = (request["view"]["data"].get("execution") or {}).get("contact_only")
     if contact_only:
         prompt = (
