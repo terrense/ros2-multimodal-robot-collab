@@ -2,6 +2,24 @@
 
 The live Session uses fresh camera and gripper samples. All positions are in the configured work frame. The controller sees no task identifiers, object poses, contact pairs or reward.
 
+## Contact proposals and feedback
+
+The [OpenRUA audit](OPENRUA_AUDIT.md) and [Uni audit](UNI_AUDIT.md) describe earlier pinned checkouts. [OpenRUA](https://github.com/terminalworld/OpenRUA) gives coding agents access to native robot interfaces. [Uni's moving-target guide](https://github.com/Open-RUA/uni-robot-agent/blob/96c72ba9dc6f840deac8ff5cba001c91f4100bd2/uni_robot_agent/resources/skills/general/gripper/moving-target-control/SKILL.md#L11-L42) emphasizes the environment clock and a fresh contact check during approach. The following changes implement our own, narrower approach to those ideas. No upstream agent was used to produce our scores.
+
+### Following a selected moving contact
+
+A predicted centre carries the timestamp of the last actual measurement. A new image with two compatible patches interrupts the grasp. A stale fit cannot renew itself. At full clearance, after transit has settled, the arm may establish a new descent reference once. This needs eight consecutive measurements at the normal three-tick cadence, a latest sample at most two ticks old, two consistent velocity estimates, no detected finger obstruction and no more than 95 mm of shift. If these checks fail the original reference remains active.
+
+Each reference permits at most 95 mm displacement. A handoff can therefore allow up to 190 mm relative to the first point. The total offset is logged against that first point. A second handoff and a sliding reference are disallowed. The 18-tick age check, the finger check and workspace bounds still apply. Older traces without age and shift fields cannot establish which stop fired.
+
+### When an image menu misses a contact
+
+[Contact proposal](../agent_harness/manipulation/contact_proposal.py) gives the local planner one additional structured call after a failed close, lift or descent, or when a matched region has no grasp point. The model chooses a work-plane bearing, radius as a percentage of apparent width and jaw angle correction. The controller projects that point into the camera and rejects an invalid action, disputed object role, footprint outside bounds, incompatible region, repeated site, insufficient budget or evidence of a load. A depth view retains the measured tracking path. A text-only model receives region measurements and feedback, not the camera pixels.
+
+The two original model proposals remain. A new pinch can use the optional third slot, replacing an extra visual grasp if present. Only a proposal bound to the current decision can proceed to comparison and selection. A new point may be wrong even if the geometry checks pass. Exposure, selection, execution, physical retention and task completion need separate measurements. Set `RUA_CONTACT_REFINEMENT=0` to disable only the extra proposal.
+
+A receiver with sufficient independent visual contrast can survive an unresolved subject relation. Repeated translations with a stable or shrinking supported load prompt a new choice. An open hand above the workspace can propose a bounded vertical entry with unchanged XY. During loaded free motion the controller subtracts up to two measured steps of approach, capped at 10 mm and the remaining distance, from the commanded translation. The measured pose, grip and stability tests are unchanged.
+
 ## What a failure means
 
 A closed jaw can be empty immediately, or it can reach the same aperture after a measurable obstruction during lift. The compatibility receipt retains its end-state code. When the transport guard fires during a grasp lift, recovery records `lift_gap_lost` with the initial gap and vertical travel available to the next decision. Only a true empty close gets the empty-site penalty. The exact failed command is still suppressed. Neither a stalled jaw nor end-effector travel proves object motion.
@@ -12,7 +30,7 @@ This distinction follows [OpenRUA’s staged grasp verification](https://github.
 
 * When the two copied noun phrases independently match different image regions, the planner withholds contacts unique to the receiving region. Release remains available with a load signal. If only the destination matches and depth is present, a measured contact can still survive. The next image resets this decision. No names or coordinates are held across scenes.
 * If distinct phrases select the same silhouette and registered depth is available, a region with no measured pinch and weak stereo support cannot justify a pick by itself. Preserve shared contacts supported by a separate region. This may defer a real object whose depth was missed. RGB-only menus are unchanged by this check.
-* A tracking stop records the age of the last usable motion estimate in ticks and the rejected total displacement in micrometres. Separate flags distinguish age over 18 ticks from cumulative shift over 95 mm. Both may apply. The accepted correction remains separate. Older receipts containing only `track_expired` do not identify which limit fired.
+* A tracking stop records the age of the last usable motion estimate in ticks and the rejected total displacement in micrometres. Separate flags distinguish age over 18 ticks from shift over 95 mm relative to the active reference. Both may apply. The accepted correction remains separate. Older receipts containing only `track_expired` do not identify which limit fired.
 * Tracking starts only for an exact depth proposal chosen by the planner. The arm samples registered depth every third control reply. Width, top, jaw angle and displacement must be compatible. Ambiguous associations terminate tracking.
 * During the first horizontal transit, five or more samples are needed. The controller can redirect an in-flight command as soon as the fit is supported. The last observation time carries over to descent. The linear fit uses at most twelve recent detections, a maximum residual of 3 mm and a speed band of 0.4–2 mm per control tick. These are engineering heuristics. A static or unresolved fit follows the ordinary hover path.
 * A moving fit realigns above the work surface, then updates the descent target with a three-tick lead. Long occlusions and corrections beyond 95 mm interrupt motion. Workspace limits, grip thresholds, two-sample arrival checks and remaining-budget checks still apply.
