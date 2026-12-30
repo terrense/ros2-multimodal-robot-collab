@@ -57,6 +57,24 @@ def test_pinch_tracks_the_same_measured_patch_as_a_pick():
         assert start_track(s, dict(pinch, **change)) is None
 
 
+def test_follow_pinch_above_observed_support_until_plane_changes():
+    def on_plane(tick, support):
+        return scene(center=(0.035, -0.03 + tick * 0.001), yaw=0, top=0.126, support=support)
+
+    s = on_plane(0, 0.064)
+    point = next(depth._caps(s))[1]["depth_contact"]
+    track = tracking.MovingContactTrack.start(s, dict(point, lift=0))
+    for tick in range(3, 24, 3):
+        track.observe(tick, on_plane(tick, 0.064))
+    assert track.descent_reference(21) is not None
+    assert track.reference is not None
+    other = on_plane(24, 0.080)
+    other["pos"] = np.array([0.035, -0.006, 0.150])
+    track.observe(24, other)
+    assert track.samples[-1][0] == 21 and track.recovered == 0
+    assert track.descent_reference(24) is None
+
+
 def test_partial_needs_live_motion_and_cannot_initiate_a_pick():
     s = reading(0)
     point = next(depth._caps(s))[1]["depth_contact"]

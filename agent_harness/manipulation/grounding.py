@@ -313,8 +313,8 @@ def actions(request, *, rejected=None):
                 why = "below_controller_minimum"
             elif feedback.repeats_stall(request, action):
                 why = "stationary_transit"
-            elif feedback.repeats_descent(request, action):
-                why = "repeated_descent"
+            elif refusal := feedback.descent_refusal(request, action):
+                why = refusal
             elif compact.repeats_direction(request, action):
                 why = "stationary_move"
             elif compact.suppress(action, data, memory["failures"]):
@@ -450,6 +450,11 @@ def recovery_hint(request):
         return f"No progress along {direction} mm. Change direction before retrying."
     if request["memory"].get("vertical_stops"):
         return "Repeated vertical stops. Try a distinct contact, wrist angle or viewpoint."
+    if d.get("depth_available") and any(
+        feedback.repeats_empty_site(request, dict(skill="grasp", args=pose))
+        for r in d["regions"] for pose in r.get("grasp_hypotheses", [])
+    ):
+        return "An unmeasured pinch closed empty here. Change the contact or inspect again."
     if receipt.get("skill") == "grasp" and receipt.get("status") in {"blocked", "timeout"}:
         return "A reach failed. Compare a different approach with a change of view."
     history = request["history"][-2:]
@@ -556,6 +561,8 @@ def pick_contrast(data, names, branches):
 
 
 def prepare(stage, request, *, refined=None):
+    if refined is not None and request["view"]["data"].get("depth_available"):
+        raise ValueError("unregistered refinement in a depth frame")
     choices, evidence = menu(request)
     data = request["view"]["data"]
     context = dict(
@@ -677,6 +684,8 @@ def prepare(stage, request, *, refined=None):
 
 
 def expand(stage, request, reply, *, refined=None):
+    if refined is not None and request["view"]["data"].get("depth_available"):
+        raise ValueError("unregistered refinement in a depth frame")
     obj = protocol.parse(reply)
     vocabulary = actions(request)
     if stage == "selection" and refined is not None and refined in request.get("proposed", []):

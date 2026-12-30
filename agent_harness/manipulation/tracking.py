@@ -157,7 +157,7 @@ class OpeningTracker:
         }
 
 
-def _visible_tops(points, top, width, yaw, center, radius):
+def _visible_tops(points, top, width, yaw, center, radius, support=0):
     """Measure an existing horizontal patch, never propose a new contact.
 
     A raised object in the surrounding pixels can obscure the outline and
@@ -166,6 +166,8 @@ def _visible_tops(points, top, width, yaw, center, radius):
     """
     import cv2
     import numpy as np
+
+    from .depth import _support_height
 
     z = points[:, :, 2]
     kernel = np.ones((3, 3), np.uint8)
@@ -194,7 +196,8 @@ def _visible_tops(points, top, width, yaw, center, radius):
             continue
         rim = cv2.dilate(patch.astype(np.uint8), kernel, iterations=4).astype(bool) & ~patch
         border = z[roi][rim]
-        if np.mean(abs(border) <= 15) < 0.18 or np.mean(border == -1000) > 0.12:
+        plane = _support_height(z[roi], patch, rim, top)
+        if plane is None or abs(plane - support) > 4:
             continue
         yield measured, long, n, orientation, np.mean(border > top + 6) > 0.05
 
@@ -217,7 +220,7 @@ class MovingContactTrack:
             return None
         tops = list(_visible_tops(
             _points(sensors["depth_m"]), primary.top, primary.width, primary.yaw,
-            primary.samples[0][1:], 4,
+            primary.samples[0][1:], 4, primary.support,
         ))
         return cls(primary, args["height"], tops[0] if len(tops) == 1 else None)
 
@@ -297,7 +300,7 @@ class MovingContactTrack:
         track = self.primary
         points = _points(sensors["depth_m"])
         tops = list(_visible_tops(
-            points, track.top, track.width, track.yaw, (x, y), 4 + 2 * (tick - stamp)
+            points, track.top, track.width, track.yaw, (x, y), 4 + 2 * (tick - stamp), track.support
         ))
         if len(tops) > 1:
             track.lost = track.ambiguous = True

@@ -39,6 +39,30 @@ def _finger_obstacle(points, center, yaw, height, top):
     return False
 
 
+def _support_height(heights, mask, rim, top):
+    """Return the observed support in mm, or None for an unsupported patch.
+
+    Keep the calibrated table test. To infer a different plane locally, require
+    a dominant level with returns beyond all four sides of the patch. A single
+    wall, shelf edge or annular void cannot establish a new table height.
+    """
+    border = heights[rim]
+    if not border.size or np.mean(border == -1000) > 0.12:
+        return None
+    if np.mean(abs(border) <= 15) >= 0.18:
+        return 0
+    level = round(float(np.median(border)))
+    if not 16 <= level <= top - 26:
+        return None
+    band = rim & (abs(heights - level) <= 3)
+    if band.sum() < max(24, 0.6 * border.size):
+        return None
+    for patch, plane in zip(np.nonzero(mask), np.nonzero(band), strict=True):
+        if (plane < patch.min()).sum() < 4 or (plane > patch.max()).sum() < 4:
+            return None
+    return level
+
+
 def _caps(s):
     points = _points(s["depth_m"])
     z = np.ascontiguousarray(points[:, :, 2])
@@ -60,11 +84,8 @@ def _caps(s):
         mask = cv2.dilate(core.astype(np.uint8), kernel).astype(bool) & (abs(heights - top) <= 4)
         rim = cv2.dilate(mask.astype(np.uint8), kernel, iterations=4).astype(bool) & ~mask
         border = heights[rim]
-        if (
-            np.mean(abs(border) <= 15) < 0.18
-            or np.mean(border > top + 6) > 0.05
-            or np.mean(border == -1000) > 0.12
-        ):
+        support = _support_height(heights, mask, rim, top)
+        if support is None or np.mean(border > top + 6) > 0.05:
             continue
         xy = np.ascontiguousarray(points[roi][mask, :2])
         center, (a, b), angle = cv2.minAreaRect(xy)
@@ -79,7 +100,7 @@ def _caps(s):
         if np.linalg.norm(np.r_[center, top] - 1000 * np.asarray(s["pos"])) < 55:
             continue
         yaw = (round(angle) + (90 if b > a else 0) + 90) % 180 - 90
-        height = max(21, top - min(18, top // 2))
+        height = max(21, support + 21, top - min(18, (top - support) // 2))
         u, v = project([center[0] / 1000, center[1] / 1000, height / 1000], 999)
         if not (0 <= u <= 999 and 0 <= v <= 999):
             continue
@@ -101,6 +122,7 @@ def _caps(s):
                 kind="elongated" if long > 1.75 * short else "compact",
                 split=False,
                 depth_top_mm=top,
+                support_z_mm=support,
                 depth_width_mm=round(short),
                 finger_obstacle=_finger_obstacle(points, center, yaw, height, top),
                 depth_contact=contact,
@@ -153,6 +175,7 @@ class ContactTrack:
     def __init__(self, cap):
         self.width = cap["depth_width_mm"]
         self.top = cap["depth_top_mm"]
+        self.support = cap.get("support_z_mm", 0)
         self.yaw = cap["depth_contact"]["yaw"]
         self.samples = [(0, *cap["xyz_mm"][:2])]
         self.obstructed = int(cap.get("finger_obstacle", False))
@@ -182,6 +205,7 @@ class ContactTrack:
             r for _, r in _caps(sensors)
             if abs(r["depth_width_mm"] - self.width) <= 5
             and abs(r["depth_top_mm"] - self.top) <= 4
+            and abs(r.get("support_z_mm", 0) - self.support) <= 4
             and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 10
             and np.linalg.norm(np.subtract(r["xyz_mm"][:2], (x, y))) <= 4 + 2 * (tick - t)
         ]

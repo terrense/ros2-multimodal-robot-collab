@@ -65,18 +65,88 @@ def repeated_descents(history, frame):
     ]
 
 
-def repeats_descent(request, action):
+def repeats_empty_site(request, action):
+    """A depth stream alone does not validate a monocular fallback pinch.
+
+    Only remember a measured empty stop near the requested site. The recent
+    failure list can span an intervening reach and inspection, unlike the
+    last-action receipt. Neither a frame-local ID nor the lift flag identifies
+    the physical contact.
+    """
+    if action["skill"] != "grasp" or "memory" not in request:
+        return False
+    frame, memory = request["view"], request["memory"]
+    data = frame["data"]
+    last = data.get("execution") or {}
+    if (
+        not data.get("depth_available") or not memory.get("failures")
+        or last.get("track_start_tick") is not None or last.get("transport_gap_lost")
+        or last.get("contact_only") or 5 < data["opening_mm"] < 70
+        or (data.get("identity") or {}).get("status") == "supported"
+    ):
+        return False
+    pose = {k: v for k, v in action["args"].items() if k != "lift"}
+    subject = data.get("matches", {}).get("subject", {})
+    for r in data["regions"]:
+        if r.get("finger_obstacle") or r.get("label_conflict"):
+            continue
+        if r.get("depth_contact") == pose:
+            return False
+        if pose in r.get("grasp_hypotheses", []) and (
+            r.get("stereo_confidence", 0) >= 45
+            or (subject.get("status") == "candidate" and subject.get("best_id") == r["id"])
+        ):
+            return False
+    xyz = rig.locate_mm(pose["u"], pose["v"], pose["height"])
+    reset = max(memory.get("accepted", []), default=-1)
+    for item in memory.get("evidence", [])[-2:]:
+        if (
+            item.get("hold_supported") or 5 < item.get("opening_mm", 0) < 70
+            or item.get("action", {}).get("skill") == "release"
+        ):
+            reset = max(reset, item["seq"])
+    for item in reversed(memory["failures"][-4:]):
+        seq = item.get("seq")
+        stroke = item.get("stroke") or {}
+        low = stroke.get("low_xyz_mm")
+        if (
+            seq is None or not reset < seq < frame["seq"] or frame["seq"] - seq > 4
+            or item.get("suspect") != "empty_closure" or item["action"]["skill"] != "grasp"
+            or not 0 <= item.get("opening_mm", -1) <= 5 or item.get("hold_supported")
+            or not low or abs(stroke.get("lift_mm", 100)) > 6
+        ):
+            continue
+        old = item["action"]["args"]
+        aimed = rig.locate_mm(old["u"], old["v"], old["height"])
+        if (
+            dist(low[:2], aimed[:2]) <= 8 and abs(low[2] - aimed[2]) <= 7
+            and dist(xyz[:2], low[:2]) <= 15 and abs(xyz[2] - low[2]) <= 10
+            and abs((pose["yaw"] - old["yaw"] + 90) % 180 - 90) < 15
+        ):
+            return True
+    return False
+
+
+def descent_refusal(request, action):
+    if repeats_empty_site(request, action):
+        return "unverified_empty_site"
     stops = request.get("memory", {}).get("vertical_stops")
     if not stops or action["skill"] != "grasp":
-        return False
+        return None
     args = action["args"]
     xyz = rig.locate_mm(args["u"], args["v"], args["height"])
-    return any(
+    if any(
         dist(xyz[:2], stop["stop_mm"][:2]) <= 12
         and stop["stop_mm"][2] - xyz[2] >= 15
         and abs((args["yaw"] - stop["yaw"] + 90) % 180 - 90) < 15
         for stop in stops
-    )
+    ):
+        return "repeated_descent"
+    return None
+
+
+def repeats_descent(request, action):
+    return descent_refusal(request, action) is not None
 
 
 def recent_misses(request):

@@ -16,7 +16,7 @@ def camera():
     rig.configure(previous)
 
 
-def scene(center=(0.035, -0.03), size=(0.084, 0.036), yaw=32, top=0.068):
+def scene(center=(0.035, -0.03), size=(0.084, 0.036), yaw=32, top=0.068, support=0):
     i, j = np.meshgrid(np.arange(256) + 0.5, np.arange(256) + 0.5)
     rays = np.stack((128 - i, 128 - j, np.full_like(i, -256 / rig.SPAN)), axis=-1)
     rays = (rays @ np.asarray(rig.ROT).T) * (rig.SPAN / 256)
@@ -26,7 +26,7 @@ def scene(center=(0.035, -0.03), size=(0.084, 0.036), yaw=32, top=0.068):
     c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
     local = xy @ [[c, -s], [s, c]]
     inside = np.all(abs(local) < np.asarray(size) / 2, axis=2)
-    depth_m = np.where(inside, distance, -camera[2] / rays[:, :, 2]).astype(np.float32)
+    depth_m = np.where(inside, distance, (support - camera[2]) / rays[:, :, 2]).astype(np.float32)
     image = np.full((256, 256, 3), 170, np.uint8)
     return dict(
         depth_m=depth_m,
@@ -48,6 +48,29 @@ def test_depth_recovers_oblique_contact_and_yaw_from_blank_rgb():
     assert abs(p["yaw"] - 32) <= 4
     protocol.interpret(json.dumps(dict(skill="grasp", args=p)))
     assert protocol.parse(json.dumps(data, allow_nan=False)) == data
+
+
+def test_measured_elevated_support_moves_the_contact_plane():
+    s = scene(top=0.104, support=0.072)
+    (_, cap), = depth.add_contacts(s, [])
+    assert cap["support_z_mm"] == 72
+    assert cap["depth_contact"]["height"] == 93
+    assert not cap["finger_obstacle"]
+    track = depth.ContactTrack.start(s, cap["depth_contact"])
+    assert not track.nearby(3, scene(top=0.104, support=0.055))
+    assert not depth.add_contacts(scene(top=0.092, support=0.072), [])
+
+
+def test_one_sided_or_inconsistent_new_support_is_not_a_plane():
+    patch = np.zeros((16, 16), bool)
+    patch[3:-3, 3:-3] = True
+    z = np.full(patch.shape, 68.0)
+    z[patch] = 115
+    assert depth._support_height(z, patch, ~patch, 115) == 68
+    z[:, :3] = 48
+    assert depth._support_height(z, patch, ~patch, 115) is None
+    z[::2] = 41
+    assert depth._support_height(z, patch, ~patch, 115) is None
 
 
 def test_follow_uses_only_selected_cap_with_consistent_recent_motion():
