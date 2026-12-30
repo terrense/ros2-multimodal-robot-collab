@@ -196,3 +196,24 @@ gap and cannot dispatch a blind grasp. The first two-view estimate starts
 normal control. A subsequent visibility loss cannot restart this probe.
 This bounded simulated motion provides no claim of obstacle clearance or
 force sensing.
+
+### Handling frames before the first plan
+
+For a stationary, unloaded, open hand with valid aligned depth, setting
+`RUA_EMPTY_VIEW_HOLD_STEPS` to a positive integer enables a single
+interruptible wait before the first decision. The default is zero. Every
+hold consumes a real control step. The observer checks every frame, retains
+at least a third of the horizon and at least 120 ticks for actions, and
+hands the current observation to the planner on a region, possible load,
+drift or missing depth. The wait cannot restart after planning begins.
+
+The separate simulated camera probe can request up to three stationary
+observations at the originally calibrated pose. These share the existing
+20-tick cap. They do not start the empty-view wait. During visual
+acquisition no gripper drive target is used as evidence of contact.
+
+When ordinary region proposals are empty, the RGB front end checks for a
+long, bounded silhouette by separating luminance and chroma from the
+background. The camera projection supplies a span estimate. A recovered
+region is marked wider than the jaw. The ordinary centre pickup remains
+disabled, and any edge contact needs its own evidence.

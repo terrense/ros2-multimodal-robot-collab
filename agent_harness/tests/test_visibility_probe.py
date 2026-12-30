@@ -62,6 +62,31 @@ def test_missing_view_cannot_extend_budget_or_escape_stall():
         probe.step(frame(0.26))
 
 
+def test_visibility_confirmation_is_stationary_and_bounded():
+    probe = VisibilityProbe()
+    probe.step(frame(0.125))
+    hold = dict(frame(0.10), observation_hold=True)
+    for _ in range(3):
+        assert not probe.step(hold).any()
+    assert probe.steps == 4
+    with pytest.raises(ValueError, match="hold"):
+        probe.step(hold)
+    with pytest.raises(ValueError, match="hold"):
+        VisibilityProbe().step(hold)
+
+
+def test_visibility_confirmation_cannot_move_goal_or_restart_motion():
+    probe = VisibilityProbe()
+    probe.step(frame(0.125))
+    with pytest.raises(ValueError, match="hold"):
+        probe.step(dict(frame(0.11, 0.11), observation_hold=True))
+    probe.step(dict(frame(0.103), observation_hold=True))
+    with pytest.raises(ValueError, match="cannot move"):
+        probe.step(frame(0.103))
+    with pytest.raises(ValueError, match="drift"):
+        probe.confirm(dict(frame(0.09), opening=0.09, opening_source="two_view_rgb_estimate"))
+
+
 def test_drift_or_false_confirmation_stops_the_probe():
     probe = VisibilityProbe()
     probe.step(frame())

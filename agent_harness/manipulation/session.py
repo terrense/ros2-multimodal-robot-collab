@@ -17,6 +17,7 @@ from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
+from .empty_view import EmptyViewHold
 from .model_transport import LocalModel
 from .visibility import VisibilityProbe
 
@@ -80,6 +81,7 @@ class Session:
         self.turns = int(turns if turns is not None else os.getenv("RUA_MAX_TURNS", "6"))
         if not instruction or self.turns < 1 or self.remaining < 1:
             raise ValueError("a public instruction and positive budgets are required")
+        self.empty_view = EmptyViewHold.configured(horizon)
         self.path = Path(directory or os.environ["RUA_RUN_DIR"]) / uuid.uuid4().hex
         self.path.mkdir(parents=True)
         self._log_lock = threading.Lock()
@@ -249,6 +251,15 @@ class Session:
                 self.backend.frames.put(final)
             self.close()
             return None
+        if self.empty_view is not None and not self.seq and self.probe is None:
+            dwell = self.empty_view
+            command = dwell.step(s, self.remaining)
+            if command is not None:
+                self.remaining -= 1
+                self.log("empty_view_hold", tick=dwell.steps, remaining=self.remaining)
+                return command
+            self.empty_view = None
+            self.log("empty_view_exit", steps=dwell.steps, reason=dwell.reason, remaining=self.remaining)
         self.motion = self._decide(s)
         self.remaining -= 1
         return next(self.motion)

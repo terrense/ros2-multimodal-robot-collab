@@ -11,6 +11,8 @@ from . import rig
 from .geometry3d import _wrist
 from .vision import locate, project, ray
 
+_MAX_BOX_PX = 300
+
 
 def wrist_view(s, xyz):
     origin, camera = _wrist(s)
@@ -59,7 +61,12 @@ def boxes(rgb):
     rects = []
     for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, w, h = cv2.boundingRect(c)
-        if min(w, h) < 15 or max(w, h) > 300 or cv2.contourArea(c) < 0.32 * w * h or min(x, y) < 1:
+        if (
+            min(w, h) < 15
+            or max(w, h) > _MAX_BOX_PX
+            or cv2.contourArea(c) < 0.32 * w * h
+            or min(x, y) < 1
+        ):
             continue
         if x + w >= 768 or y + h >= 768:
             continue
@@ -156,6 +163,67 @@ def _grid(im):
     return cv2.resize(im, (768, 768), interpolation=cv2.INTER_CUBIC)
 
 
+def _wide_regions(image, grid):
+    """Recover long foreground silhouettes only when the ordinary proposals are empty."""
+    # A dark occluder can connect the foreground to the frame border. Keep
+    # luminance and chroma components separate, without choosing a target hue.
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB).astype(np.float32)
+    border = np.concatenate(
+        (lab[:4], lab[-4:], lab[:, :4].transpose(1, 0, 2), lab[:, -4:].transpose(1, 0, 2))
+    )
+    delta = lab - np.median(border, axis=(0, 1))
+    chroma = np.linalg.norm(delta[..., 1:], axis=2)
+    size = len(image)
+    scale = len(grid) // size
+    masks = (chroma > 16, np.abs(delta[..., 0]) > 64)
+    # A smooth illumination gradient can produce a convincing closed mask.
+    # Require a local contrast transition along most of its actual perimeter.
+    contrast = cv2.morphologyEx(image, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)).max(axis=2)
+    result = []
+    for mask in masks:
+        mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            if (
+                w * scale <= _MAX_BOX_PX
+                or w > 0.8 * size
+                or not 1.8 <= w / h <= 6
+                or min(x, y, size - x - w, size - y - h) < 3
+            ):
+                continue
+            area = cv2.contourArea(c)
+            if (
+                area < 0.5 * w * h
+                or area < 0.7 * cv2.contourArea(cv2.convexHull(c))
+                or mask[y : y + h, x : x + w].mean() < 0.45
+                or (contrast[c[:, 0, 1], c[:, 0, 0]] >= 36).mean() < 0.60
+            ):
+                continue
+            box = (x * scale, y * scale, w * scale, h * scale, False)
+            try:
+                with np.errstate(divide="raise", invalid="raise"):
+                    region = geometry(grid, box)
+                # Check the entire visible span at the estimated height. A
+                # partial silhouette is not evidence of a narrower contact.
+                ends = [
+                    locate(p * 999 / size, region["v"], region["z_hint_mm"]) for p in (x, x + w)
+                ]
+            except (ValueError, FloatingPointError):
+                continue
+            span = round(1000 * np.linalg.norm(ends[1] - ends[0]))
+            if not 89 <= span <= 410 or not all(
+                lo <= v <= hi for v, (lo, hi) in zip(region["xyz_mm"], rig.LIMITS, strict=True)
+            ):
+                continue
+            region.update(
+                kind="wide", width_mm=span, center_span_exceeds_jaw=True, wide_rgb_fallback=True
+            )
+            result.append((box, region))
+    # Do not emit competing contact hypotheses for overlapping silhouettes.
+    return sorted(result, key=lambda pair: -pair[0][2] * pair[0][3])[:1]
+
+
 def observe(s):
     rgb, eye = s["images"]
     if (
@@ -185,6 +253,8 @@ def observe(s):
         from .depth import add_contacts
 
         pairs = add_contacts(s, pairs)
+    if not pairs:
+        pairs = _wide_regions(np.asarray(raw_base), rgb)
     base, near = Image.fromarray(rgb), Image.fromarray(eye)
     marked = raw_base.copy()
     pen = ImageDraw.Draw(marked)
