@@ -173,6 +173,8 @@ def context(request, anchors):
         info["contact_intent"] = intent
     if (missed := feedback.stalled_transit(request)) is not None:
         info["stalled_hover_xy_mm"] = missed
+    if stops := request["memory"].get("vertical_stops"):
+        info["vertical_stops"] = stops
     if hint := grounding.recovery_hint(request):
         info["recovery"] = hint
     if old:
@@ -217,6 +219,8 @@ def compile_tool(request, anchors, reply):
             raise ValueError("redundant jaw command")
         if feedback.repeats_stall(request, base):
             raise ValueError("same stalled approach")
+        if feedback.repeats_descent(request, base):
+            raise ValueError("repeated vertical stop")
         if compact.repeats_direction(request, base):
             raise ValueError("same stalled direction")
         return region, base
@@ -284,6 +288,8 @@ def compile_tool(request, anchors, reply):
         raise ValueError("workspace or command budget")
     if feedback.repeats_stall(request, action):
         raise ValueError("same stalled approach")
+    if feedback.repeats_descent(request, action):
+        raise ValueError("repeated vertical stop")
     if compact.repeats_direction(request, action):
         raise ValueError("same stalled direction")
     if compact.suppress(action, d, request["memory"]["failures"]):

@@ -17,6 +17,8 @@ def opportunity(request):
     if compact.hold_state(d) in {"uncertain", "supported"} or d.get("carried"):
         return None
     last = d.get("execution") or {}
+    if last.get("contact_only"):
+        return None
     # A partial aperture alone is never permission to reopen. An actual
     # empty pick with a matching fresh reading can retry through Arm's
     # normal raise, open and measured open-before-descent checks.
@@ -159,6 +161,8 @@ def resolve(request, raw, choices):
         raise RetryContact("finger clearance", obj)
     if feedback.lower_bound(d, action) > d["remaining"]:
         raise ValueError("budget")
+    if feedback.repeats_descent(request, action):
+        raise ValueError("repeated vertical stop")
     if compact.suppress(action, d, request["memory"]["failures"]):
         raise ValueError("previous failure")
     # A diameter alone is insufficient when a region is foreshortened or merged.

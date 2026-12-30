@@ -5,6 +5,60 @@ from math import ceil, cos, dist, radians, sin
 from . import rig
 
 
+def repeated_descents(history, frame):
+    """Find independent, aligned vertical stops in the current open-jaw run."""
+    attempts = []
+    for i in range(len(history) - 1, max(-1, len(history) - 7), -1):
+        action = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        motion = after.get("execution") or {}
+        # A successful interaction, a new load or a moving target invalidates
+        # this local observation. No geometric claim survives an unknown reply.
+        if (
+            action["skill"] != motion.get("skill")
+            or action["skill"] not in {"grasp", "move", "wait", "turn"}
+            or motion.get("track_start_tick") is not None
+            or motion.get("grip_changed") is not False
+            or after["opening_mm"] < 70
+            or after["opening_mm"] != motion.get("opening_mm")
+            or motion.get("stage") in {"close", "lift"}
+        ):
+            break
+        if motion.get("stage") != "descend" or motion.get("status") != "blocked":
+            continue
+        target, end = motion.get("target_mm"), motion.get("actual_mm")
+        if (
+            action["skill"] != "grasp" or not target or not end
+            or dist(end, after["xyz_mm"]) > 3
+            or dist(end[:2], target[:2]) > 8 or end[2] - target[2] < 15
+            or motion.get("orientation_error_mrad") is None
+            or not 0 <= motion["orientation_error_mrad"] <= 80
+        ):
+            continue
+        attempts.append(dict(stop_mm=end, yaw=action["args"]["yaw"]))
+    return [
+        a for a in attempts if any(
+            b is not a and dist(a["stop_mm"][:2], b["stop_mm"][:2]) <= 12
+            and abs(a["stop_mm"][2] - b["stop_mm"][2]) <= 6
+            for b in attempts
+        )
+    ]
+
+
+def repeats_descent(request, action):
+    stops = request.get("memory", {}).get("vertical_stops")
+    if not stops or action["skill"] != "grasp":
+        return False
+    args = action["args"]
+    xyz = rig.locate_mm(args["u"], args["v"], args["height"])
+    return any(
+        dist(xyz[:2], stop["stop_mm"][:2]) <= 12
+        and stop["stop_mm"][2] - xyz[2] >= 15
+        and abs((args["yaw"] - stop["yaw"] + 90) % 180 - 90) < 15
+        for stop in stops
+    )
+
+
 def stalled_transit(request):
     """Return a stationary, missed hover target for the next decision only."""
     data = request["view"]["data"]

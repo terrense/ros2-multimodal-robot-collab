@@ -56,6 +56,8 @@ def public(history, frame, rua, *, variant="rua"):
     result = dict(view=frame, history=past)
     if rua:
         result["memory"] = recovery.prepare(history, frame, variant)
+        if stops := feedback.repeated_descents(history, frame):
+            result["memory"]["vertical_stops"] = stops
         if _observed_open_start(history, frame):
             result["memory"]["observed_open_start"] = True
         # Retain only public evidence for the particular region addressed.

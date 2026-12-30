@@ -155,3 +155,10 @@ before dispatch. The planner receives the observed stall and a checked
 recovery direction where available. A high start with conflicting silhouette
 evidence requires an observed open check before a bounded vertical entry.
 Motion, gap and image observations determine these checks across tasks.
+
+For the last six actions, the planner can remember two aligned descents
+that stopped at similar heights at least 15 mm above the requested plane.
+A repeat at the same lateral site and wrist angle is withheld. A different
+angle, a shifted site or a higher goal can still be proposed. A moving
+target, changed grip or missing aperture evidence clears the chain. These
+are stop measurements, not a map of obstacle surfaces.

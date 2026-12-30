@@ -215,6 +215,59 @@ def test_contact_intent_cannot_inject_tools(monkeypatch):
         model.phrases("move the part")
 
 
+def descent_history():
+    from copy import deepcopy
+    req = scene()
+    frames = [dict(deepcopy(req["view"]), seq=i) for i in range(4)]
+    pose = frames[0]["data"]["regions"][0]["grasp_hypotheses"][0]
+    rows = []
+    for i, yaw in enumerate((0, 60, 24)):
+        end = [2 + i, 0, 92 + i] if i != 1 else [-35, -50, 216]
+        data = frames[i+1]["data"]
+        data.update(xyz_mm=end, execution=dict(
+            skill="grasp", stage="descend" if i != 1 else "transit", status="blocked",
+            target_mm=[0, 0, 50], actual_mm=end, opening_mm=79,
+            orientation_error_mrad=25, grip_changed=False,
+        ))
+        action = dict(skill="grasp", args=dict(pose, yaw=yaw))
+        rows.append(dict(frame=frames[i], action=action, options=[action]))
+    return rows, frames[-1]
+
+
+def test_aligned_stops_survive_interleaved_attempt_but_leave_new_approach():
+    from agent_harness.manipulation import feedback
+
+    rows, frame = descent_history()
+    req = reason.public(rows, frame, True)
+    region = frame["data"]["regions"][0]
+    pose = region["grasp_hypotheses"][0]
+    region["grasp_hypotheses"].append(dict(pose, yaw=80))
+    assert len(req["memory"]["vertical_stops"]) == 2
+    rejected = {}
+    choices = grounding.actions(req, rejected=rejected)
+    assert rejected["grasp_7"] == "repeated_descent" and "angle1_7" in choices
+    assert feedback.repeats_descent(req, dict(skill="grasp", args=dict(pose, lift=0, yaw=179)))
+    assert not feedback.repeats_descent(req, dict(skill="grasp", args=dict(pose, height=90)))
+    anchors, _ = mp._anchors(req)
+    assert mp.context(req, anchors)["vertical_stops"]
+    with pytest.raises(ValueError, match="vertical stop"):
+        mp.compile_tool(req, anchors, answer(tool="pinch_7", dx=9, dy=0, dz=0, dyaw=-80))
+
+
+@pytest.mark.parametrize("change", [
+    dict(track_start_tick=0), dict(grip_changed=True), dict(orientation_error_mrad=200),
+    dict(status="reached"), dict(target_mm=[0, 0, 89]), dict(target_mm=[-80, 0, 50]),
+    dict(opening_mm=30), dict(actual_mm=[3, 0, 73]), dict(orientation_error_mrad=None),
+])
+def test_one_stop_or_uncertain_alignment_does_not_hide_contact(change):
+    from agent_harness.manipulation import feedback
+
+    rows, frame = descent_history()
+    assert not feedback.repeated_descents(rows[-1:], frame)
+    frame["data"]["execution"].update(change)
+    assert not feedback.repeated_descents(rows, frame)
+
+
 @pytest.mark.parametrize(
     "change",
     [

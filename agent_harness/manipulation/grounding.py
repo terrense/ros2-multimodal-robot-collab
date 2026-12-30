@@ -313,6 +313,8 @@ def actions(request, *, rejected=None):
                 why = "below_controller_minimum"
             elif feedback.repeats_stall(request, action):
                 why = "stationary_transit"
+            elif feedback.repeats_descent(request, action):
+                why = "repeated_descent"
             elif compact.repeats_direction(request, action):
                 why = "stationary_move"
             elif compact.suppress(action, data, memory["failures"]):
@@ -446,6 +448,8 @@ def recovery_hint(request):
         return "Two full-open samples above the workspace. Only vertical entry can reach a hover."
     if direction := compact.stationary_move(request):
         return f"No progress along {direction} mm. Change direction before retrying."
+    if request["memory"].get("vertical_stops"):
+        return "Repeated vertical stops. Try a distinct contact, wrist angle or viewpoint."
     if receipt.get("skill") == "grasp" and receipt.get("status") in {"blocked", "timeout"}:
         return "A reach failed. Compare a different approach with a change of view."
     history = request["history"][-2:]
