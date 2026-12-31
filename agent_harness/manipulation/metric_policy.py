@@ -300,6 +300,10 @@ def context(request, anchors):
     }
     if d.get("spatial_evidence"):
         info["spatial"] = d["spatial_evidence"]
+    if d.get("load_evidence"):
+        info["load_evidence"] = d["load_evidence"]
+    if d.get("target_continuity"):
+        info["target_continuity"] = d["target_continuity"]
     if d.get("arm_layout"):
         info["arm_layout"] = d["arm_layout"]
         for name, entry in info["anchors"].items():
@@ -354,6 +358,8 @@ def context(request, anchors):
 
 
 def compile_tool(request, anchors, reply, *, fixed=False):
+    from .target_guard import action_veto
+
     fields = _schema(list(anchors))["properties"]
     obj = protocol.parse(reply)
     if not isinstance(obj, dict) or set(obj) != set(fields) or not isinstance(obj["tool"], str):
@@ -369,6 +375,8 @@ def compile_tool(request, anchors, reply, *, fixed=False):
     if name not in anchors:
         raise ValueError("unknown anchor")
     region, base = anchors[name]
+    if action_veto(request["view"]["data"], base["skill"]):
+        raise ValueError("fresh target or load evidence required")
     dx, dy, dz, turn = (obj[k] for k in ("dx", "dy", "dz", "dyaw"))
     if fixed and (name in {"translate", "turn"} or any((dx, dy, dz, turn))):
         raise ValueError("revision requires an unmodified anchor")

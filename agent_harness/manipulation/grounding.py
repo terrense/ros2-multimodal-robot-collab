@@ -218,7 +218,7 @@ def _unverified_substitutes(data):
 
 
 def actions(request, *, rejected=None):
-    from . import action_review, part_skill
+    from . import action_review, part_skill, target_guard
 
     data = request["view"]["data"]
     result = {}
@@ -246,10 +246,13 @@ def actions(request, *, rejected=None):
             result["grasp_previous_site"] = footprint
     for r in data["regions"]:
         key = str(r["id"])
+        if r.get("contact_rejected"):
+            continue
         if r.get("raised_geometry"):
             if memory is not None:
-                if pinch := part_skill.pinch(data, r):
-                    result["part_" + key] = pinch
+                if contact := part_skill.action_for(data, r):
+                    prefix = "press_" if contact["skill"] == "press" else "part_"
+                    result[prefix + key] = contact
                 elif rejected is not None:
                     rejected["part_" + key] = part_skill.refusal(data, r)
             continue
@@ -285,6 +288,10 @@ def actions(request, *, rejected=None):
         result["observe"] = dict(skill="wait", args=dict(steps=1))
     for name, action in result.items():
         protocol.interpret(json.dumps(action))
+        if veto := target_guard.action_veto(data, action["skill"]):
+            if rejected is not None:
+                rejected[name] = veto
+            continue
         if action in allowed.values():
             continue
         if (data.get("execution") or {}).get("contact_only") and (
@@ -361,7 +368,8 @@ def actions(request, *, rejected=None):
                         if rejected is not None:
                             rejected[key] = "finger_margin"
     if memory is not None and spatial_pick.get("status") == "candidate" and any(
-        r.get("raised_geometry") and r["id"] == spatial_pick["best_id"] for r in data["regions"]
+        (r.get("raised_geometry") or r.get("contact_rejected"))
+        and r["id"] == spatial_pick["best_id"] for r in data["regions"]
     ):
         # Even when a matched part is temporarily blocked, do not swap in
         # another object's default grasp or a lift of the whole support.

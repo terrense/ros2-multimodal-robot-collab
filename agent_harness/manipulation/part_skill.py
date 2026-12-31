@@ -1,4 +1,4 @@
-"""Link registered depth parts to frame-local, explicitly chosen pinches.
+"""Link registered depth parts to frame-local, explicitly chosen contacts.
 
 The geometry pass has no language input. A local support is evidence about
 height, never a change to the camera, TCP origin or workspace envelope.
@@ -10,11 +10,38 @@ from collections import Counter
 from . import compact, feedback, rig
 
 
-def scan(s, data, *, counts=None):
+def _same_surface(item, shape):
+    """Associate only co-located measurements of the same visible material.
+
+    A generic cap's command height can differ from its measured top. Match
+    the *measured* pixel and height, never the commanded TCP coordinates.
+    """
+    m = item.get("measurement") or {}
+    pixel = item.get("measurement_pixel") or m.get("pixel")
+    if shape.get("shape") == "side_loop":
+        # The centre of an RGB silhouette may see through the hole to a
+        # surface behind it. The rim's top and that surface need not agree.
+        x, y, w, h = shape["bbox"]
+        if "u" in item:
+            pixel = [round(item[k] * 256 / 999) for k in ("u", "v")]
+        return bool(pixel and x <= pixel[0] < x + w and y <= pixel[1] < y + h)
+    top = item.get("depth_top_mm")
+    if top is None and m.get("status") == "measured":
+        top = m["xyz_mm"][2]
+    if not pixel or top is None or not shape.get("measurement_pixel"):
+        return False
+    return (
+        abs(top - shape["depth_top_mm"]) <= 4
+        and math.dist(pixel, shape["measurement_pixel"]) <= 6
+        and abs(item.get("support_z_mm", shape["support_z_mm"]) - shape["support_z_mm"]) <= 4
+    )
+
+
+def scan(s, data, *, counts=None, observe_only=False):
     """Extend the scene before semantic association. Never add an action here."""
     import numpy as np
 
-    from . import depth, raised_contacts, scene_geometry, support_surfaces
+    from . import contact_shapes, depth, raised_contacts, scene_geometry, support_surfaces
 
     if s.get("depth_m") is None:
         return []
@@ -27,18 +54,53 @@ def scan(s, data, *, counts=None):
         m = r.get("measurement") or {}
         if m.get("status") == "measured":
             m["support"] = support_surfaces.relative(planes, m["xyz_mm"])
-    rejected = []
+    rejected, observed = [], []
     parts = raised_contacts.discover(
-        s, points=points, planes=planes, counts=counts, rejected=rejected
+        s, points=points, planes=planes, counts=counts, rejected=rejected,
+        observations=observed, observe_only=observe_only,
     )
+    data["observed_parts"] = observed
+    denied = []
+    shapes = contact_shapes.discover(s, points=points, planes=planes, counts=counts, rejected=denied)
+    rejected.extend(denied)
+    profiles = shapes + denied
+    for q in profiles:
+        if any(_same_surface(r["raised_geometry"], q) for r in observed):
+            continue
+        px = q["measurement_pixel"]
+        m = scene_geometry._measurement(points, *px, hand)
+        if not m.get("in_workspace") or abs(m["xyz_mm"][2] - q["depth_top_mm"]) > 4:
+            continue
+        # Preserve a visible top across a temporary loss of finger clearance.
+        # Intermediate control ticks can refresh geometry but carry no poses.
+        ref = {k: q[k] for k in (
+            "shape", "depth_width_mm", "length_mm", "support_z_mm",
+            "depth_top_mm", "bbox", "measurement_pixel",
+        )}
+        observed.append(dict(
+            kind=q["shape"], width_mm=q["depth_width_mm"], measurement=m,
+            read_only=True, raised_geometry=dict(ref, read_only=True),
+        ))
+    if observe_only:
+        return planes
+    # A known profile owns its own approach checks. If these fail, neither
+    # a legacy ridge nor a generic cap may offer an easier grasp of it.
+    parts = shapes + [p for p in parts if not any(_same_surface(p, q) for q in profiles)]
     # Keep occluded alternatives visible as *diagnostics*. Never give them an
     # action binding, even if there is only one visible object.
     if rejected:
         data["part_rejections"] = [
-            {k: p[k] for k in ("measurement_pixel", "support_z_mm", "depth_top_mm", "reasons")}
+            {k: p[k] for k in (
+                "shape", "measurement_pixel", "support_z_mm", "depth_top_mm", "material_offset_mm", "reasons",
+            ) if k in p}
             for p in rejected[:4]
         ]
     regions = data["regions"]
+    for r in regions:
+        if any(_same_surface(r, q) for q in profiles):
+            r.pop("depth_contact", None)
+            r["contact_rejected"] = True
+            r["grasp_hypotheses"] = []
     start = 1 + max((r["id"] for r in regions), default=0)
     for part in parts[:6]:
         xyz = part["xyz_mm"]
@@ -57,32 +119,47 @@ def scan(s, data, *, counts=None):
         m.update(finger_obstacle=False, corridors_observed=True)
         u, v = (round((i + 0.5) * 999 / 256) for i in px)
         _, _, w, h = part["bbox"]
-        regions.append(
-            dict(
-                id=start,
-                u=u,
-                v=v,
-                width_px=3 * w,
-                height_px=3 * h,
-                width_mm=part["depth_width_mm"],
-                kind="elongated",
-                split=False,
-                z_hint_mm=m["xyz_mm"][2],
-                xyz_mm=m["xyz_mm"],
-                grasp_hypotheses=[],
-                measurement=m,
-                raised_geometry=part,
-                part_tick=data["control_tick"],
-            )
+        # Keep the ID printed on the image sheet when replacing a depth cap.
+        matches = [r for r in regions if r.get("contact_rejected") and _same_surface(r, part)]
+        if len(matches) > 1 or any(_same_surface(part, q) for q in denied):
+            counts["ambiguous_part"] += 1
+            continue
+        candidate = dict(
+            id=matches[0]["id"] if matches else start,
+            u=u,
+            v=v,
+            width_px=3 * w,
+            height_px=3 * h,
+            width_mm=part["depth_width_mm"],
+            kind="compact" if part.get("shape") in ("cylinder", "button") else "elongated",
+            split=False,
+            z_hint_mm=m["xyz_mm"][2],
+            xyz_mm=m["xyz_mm"],
+            grasp_hypotheses=[],
+            measurement=m,
+            raised_geometry=part,
+            part_tick=data["control_tick"],
         )
+        if matches:
+            regions[regions.index(matches[0])] = candidate
+        else:
+            regions.append(candidate)
+            start += 1
         counts["part_regions"] += 1
-        start += 1
+        observed[:] = [
+            x for x in observed if not _same_surface(x["raised_geometry"], part)
+        ]
     return planes
 
 
 def refusal(data, r):
     """A precise point has no implied identity or permission to lift."""
+    from .target_guard import contact_veto
+
+    if veto := contact_veto(data):
+        return veto
     part = r["raised_geometry"]
+    press = part.get("skill") == "press"
     m = r.get("measurement") or {}
     if (
         not data.get("depth_available")
@@ -96,16 +173,16 @@ def refusal(data, r):
         or m.get("finger_obstacle") is not False
         or part.get("finger_obstacle") is not False
         or r.get("finger_obstacle")
-        or not part.get("raised_part")
+        or not (part.get("raised_part") or press)
         or part.get("read_only")
     ):
         return "reacquire_geometry"
-    args = part["depth_contact"]
+    args = part["press_pose" if press else "depth_contact"]
     if (
         rig.locate_mm(args["u"], args["v"], args["height"]) != part["xyz_mm"]
-        or feedback.finger_margin(args) < 0
+        or (not press and feedback.finger_margin(args) < 0)
         or math.dist(part["xyz_mm"][:2], m["xyz_mm"][:2]) > 5
-        or not part["support_z_mm"] + 21 <= args["height"] < part["depth_top_mm"]
+        or (not press and not part["support_z_mm"] + 21 <= args["height"] < part["depth_top_mm"])
     ):
         return "check_contact_frame"
     match = data.get("matches", {})
@@ -118,10 +195,19 @@ def refusal(data, r):
         or (data.get("identity") or {}).get("status") in ("mismatch", "supported")
     ):
         return "conflicting_role"
-    if (data.get("language") or {}).get("intent") == "press":
+    intent = (data.get("language") or {}).get("intent")
+    if press:
+        if not data.get("sim_press") or intent != "press":
+            return "require_press_intent"
+        if (not 26 <= args["height"] <= 190 or args["height"] != part["depth_top_mm"]
+                or any(not lo + 58 <= p <= hi - 58
+                       for p, (lo, hi) in zip(part["xyz_mm"][:2], rig.LIMITS[:2], strict=True))):
+            return "check_press_frame"
+    elif intent == "press":
         return "press_is_not_pinch"
     gap = data.get("opening_mm")
-    if type(gap) is not int or not max(70, part["depth_width_mm"] + 10) <= gap <= 80:
+    lower = 70 if press else max(70, part["depth_width_mm"] + 10)
+    if type(gap) is not int or not lower <= gap <= 80:
         return "check_opening"
     if (
         data.get("carried")
@@ -133,22 +219,31 @@ def refusal(data, r):
 
 
 def pinch(data, r):
-    if refusal(data, r):
+    if refusal(data, r) or r["raised_geometry"].get("skill") == "press":
         return None
     return dict(skill="grasp", args=dict(r["raised_geometry"]["depth_contact"], lift=0))
 
 
+def action_for(data, r):
+    if r["raised_geometry"].get("skill") != "press":
+        return pinch(data, r)
+    if not refusal(data, r):
+        return dict(skill="press", args=dict(r["raised_geometry"]["press_pose"]))
+    return None
+
+
 def binding(data, action):
     """Bind the selected pose again at dispatch, independent of proposal source."""
-    if action["skill"] != "grasp":
+    if action["skill"] not in {"grasp", "press"}:
         return None
     pose = {k: v for k, v in action["args"].items() if k != "lift"}
     parts = [
-        r for r in data["regions"] if r.get("raised_geometry", {}).get("depth_contact") == pose
+        r for r in data["regions"]
+        if pose in (r.get("raised_geometry", {}).get("depth_contact"), r.get("raised_geometry", {}).get("press_pose"))
     ]
     if not parts:
         return None
-    if len(parts) != 1 or pinch(data, parts[0]) != action:
+    if len(parts) != 1 or action_for(data, parts[0]) != action:
         raise ValueError("unbound or modified part pinch")
     return parts[0]["raised_geometry"]
 
@@ -157,18 +252,22 @@ def report(data, r):
     """Expose partial evidence, keeping surface and action coordinates separate."""
     p = r["raised_geometry"]
     reason = refusal(data, r)
+    press = p.get("skill") == "press"
     return dict(
         id=r["id"],
+        shape=p.get("shape", "raised_part"),
+        skill=p.get("skill", "pinch"),
+        track=r.get("track"),
         source_tick=r["part_tick"],
         top_z_mm=p["depth_top_mm"],
         support_z_mm=p["support_z_mm"],
         rise_mm=p["depth_top_mm"] - p["support_z_mm"],
         measured_xyz_mm=r["measurement"]["xyz_mm"],
-        closing_xyz_mm=p["xyz_mm"],
+        **{"press_xyz_mm" if press else "closing_xyz_mm": p["xyz_mm"]},
         span_mm=p["depth_width_mm"],
-        yaw_deg=p["depth_contact"]["yaw"],
+        yaw_deg=p["press_pose" if press else "depth_contact"]["yaw"],
         next_check=reason or "verify_again_at_hover",
-        contact_only=True,
+        contact_only=not press,
     )
 
 

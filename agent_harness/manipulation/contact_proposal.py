@@ -11,8 +11,10 @@ from . import action_review, compact, feedback, protocol, rig
 
 
 def opportunity(request):
+    from .target_guard import contact_veto
+
     d = request["view"]["data"]
-    if "memory" not in request or d.get("depth_available"):
+    if "memory" not in request or d.get("depth_available") or contact_veto(d):
         return None
     if feedback.displaced_subject(request) or feedback.inspect_shortfall(request):
         return None

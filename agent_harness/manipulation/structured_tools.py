@@ -58,6 +58,7 @@ def inspect(data, rid):
     track = measured.get("track") or {}
     return {
         "region": rid,
+        "object_track": region.get("track"),
         "source_tick": data.get("control_tick"),
         "estimated_xyz_mm": region["xyz_mm"],
         "contact_hypotheses_mm": [
@@ -107,10 +108,14 @@ def propose(model, request, anchors, info, *, retry):
     )
     if content["capabilities"]["parts"]:
         prompt += (
-            " A raised part has a visible top and a different closing pose. "
-            "Only use a listed pinch to hold it in place. Never lift it by default. "
+            " Use a listed pinch at its checked closing pose below the measured top. "
+            "A listed press pushes down on the top. Never lift a constrained part. "
             "Relative height above support is not a robot z coordinate."
         )
+    if d.get("target_continuity", {}).get("block_new_contact"):
+        prompt += " Reacquire the original subject from another view. A new image index does not identify it."
+    if d.get("load_evidence", {}).get("status") == "conflict":
+        prompt += " The aperture and visual cues conflict. Inspect the load without releasing or squeezing."
     if "measure_point" in measurements:
         prompt += " measure_point checks any front-view UV from 0 to 999, even outside the listed regions."
     if content["capabilities"]["outside_workspace"] or content["capabilities"]["unassigned_motion"]:

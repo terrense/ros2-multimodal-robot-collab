@@ -644,6 +644,23 @@ class Arm:
             and abs(np.linalg.norm(q) - 1) <= 0.001 and 0 <= gap <= 0.100
         )
 
+    def _press_reference(self, s, goal):
+        """Only a stationary, freshly reacquired top can support a part press."""
+        if self._part is None:
+            return True
+        from .contact_shapes import recheck
+
+        current = recheck(s, self._part)
+        if (
+            current is None or current.get("skill") != "press"
+            or np.linalg.norm(np.asarray(current["xyz_mm"]) - np.asarray(goal) * 1000) > 3
+            or current["press_pose"]["yaw"] != self._part["press_pose"]["yaw"]
+        ):
+            self._report["relief_unconfirmed"] = True
+            return False
+        self._report["press_verified_tick"] = self._report["steps"]
+        return True
+
     def _press_down(self, s, goal, reserve, cap):
         """Bound the final stroke and keep time for a vertical retreat.
 
@@ -656,6 +673,8 @@ class Arm:
         for tick in range(cap + 1):
             z = float(s["pos"][2])
             dz = z - goal[2]
+            if not self._press_reference(s, goal):
+                return s, "blocked"
             if dz <= 0.040 and self._report["stage"] != "press":
                 self._stage(s, "press", goal)
             if self._report["opening_mm"] > self.EMPTY_MM:
@@ -725,6 +744,8 @@ class Arm:
         self._check_bounds(hover)
         estimate = feedback.lower_bound(dict(xyz_mm=_millimetres(start)), dict(skill="press", args=args))
         self._report.update(estimated_steps=estimate, press_target_mm=_millimetres(goal))
+        if not self._press_reference(s, goal):
+            raise _Stop("blocked")
         if self._budget is None:
             raise _Stop("insufficient_budget")
         self._require(estimate)
@@ -744,6 +765,8 @@ class Arm:
             s, hover, limit, stage="transit", grip=-1, reserve=13 + descent + reserve
         )
         self._require(13 + descent + reserve)
+        if not self._press_reference(s, goal):
+            raise _Stop("blocked")
         s = yield from self._jaw(s, True, 13)
         gaps = self._report["jaw"]["samples_mm"][-3:]
         self._report["press_close_mm"] = gaps
@@ -990,10 +1013,11 @@ class Arm:
             raise ValueError("press requires a fresh complete wrist sample")
         self._stage(s, "guard", s["pos"])
         try:
-            if part is not None and (
-                s.get("depth_m") is None or action["skill"] != "grasp"
-                or action["args"].get("lift") != 0
-            ):
+            if part is not None and (s.get("depth_m") is None or not (
+                action["skill"] == "grasp" and action["args"].get("lift") == 0 and part.get("depth_contact")
+                or action["skill"] == "press" and part.get("skill") == "press"
+                and action["args"] == part.get("press_pose")
+            )):
                 self._report["relief_unconfirmed"] = True
                 raise _Stop("blocked")
             yield from self._plan(s, action["skill"], action["args"])

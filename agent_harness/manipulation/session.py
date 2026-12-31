@@ -19,8 +19,11 @@ from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
 from .empty_view import EmptyViewHold
+from .load_evidence import LoadObserver
 from .model_transport import LocalModel
+from .object_tracks import ObjectTracks
 from .scene_geometry import SurfaceObserver, comparable_contact
+from .target_guard import TargetGuard, action_veto
 from .visibility import CameraRecovery, VisibilityProbe
 
 
@@ -82,6 +85,9 @@ class Session:
         self.instruction = instruction
         self.horizon = horizon
         self.surfaces = SurfaceObserver()
+        self.object_tracks = ObjectTracks()
+        self.load_observer = LoadObserver()
+        self.target_guard = TargetGuard()
         self.remaining = horizon
         self.turns = int(turns if turns is not None else os.getenv("RUA_MAX_TURNS", "6"))
         if not instruction or self.turns < 1 or self.remaining < 1:
@@ -148,6 +154,7 @@ class Session:
             opening_mm=round(float(s["opening"]) * 1000),
         )
         planes = part_skill.scan(s, data) if data["depth_available"] else []
+        self.object_tracks.update(data)
         if isinstance(self.model, LocalModel) and self.model.structured_tools:
             from .scene_geometry import PointReader
 
@@ -170,6 +177,7 @@ class Session:
         # cannot erase the last low, occluded approach or its load evidence.
         raw = copy.deepcopy(data) if can_review else None
         self.observer.enrich(s, data)
+        data["load_evidence"] = self.load_observer.describe(data)
         if can_review:
             revised = self.focus.update(data, self.observer.phrases, self.model)
             if revised:
@@ -178,6 +186,7 @@ class Session:
                 self.observer = grounding.Observer(self.engine, revised)
                 data = raw
                 self.observer.enrich(s, data)
+                data["load_evidence"] = self.load_observer.describe(data)
                 self.log("refocus", attempts=len(self.focus.attempts), phrases=revised)
             if self.focus.attempts:
                 data["attempted_subjects"] = list(self.focus.attempts)
@@ -208,6 +217,7 @@ class Session:
 
             self.model.skill_frame = capture(data, s.get("images", ()), self.seq)
         excluded = self.excluded.mark(s, data)
+        data["target_continuity"] = self.target_guard.update(data)
         avoided = grounding._destination_contacts(data)
         self.log(
             "observe",
@@ -249,6 +259,9 @@ class Session:
         }
         if decision["selected"] != decision["initial"]:
             s = s["select_arm"](decision["selected"])
+            self.load_observer = LoadObserver()
+            if "pos" in s and "quat" in s and "opening" in s:
+                self.load_observer.advance(s, self.horizon - self.remaining)
         self.log("arm_selection", **decision)
         return s
 
@@ -273,10 +286,12 @@ class Session:
             raise action
         if action is None:
             raise RuntimeError("RUA terminated without an action")
+        if blocked := action_veto(data, action["skill"]):
+            raise ValueError(f"unverified manipulation command: {blocked}")
         region = self.model.contact_region(self.seq, action) if isinstance(self.model, LocalModel) else None
         part = part_skill.binding(data, action)
         if part is not None:
-            self.log("part_pinch", control_tick=data["control_tick"], geometry=part)
+            self.log("part_contact", control_tick=data["control_tick"], geometry=part)
         self.observer.remember(s, data, action, refined_region=region)
         self.focus.remember(action, data)
         self.log("dispatch", action=action)
@@ -303,6 +318,9 @@ class Session:
             raise
 
     def _step(self, s):
+        tick = self.horizon - self.remaining
+        if "pos" in s and "opening" in s and "quat" in s:
+            self.load_observer.advance(s, tick)
         if self.motion is not None:
             self.surfaces.advance(s, self.horizon - self.remaining)
         if self.probe is not None and not self.probe.finished:
@@ -364,6 +382,10 @@ class Session:
                 self.log("motion", receipt=self.arm.receipt(), low_xyz_mm=self.low)
                 self.motion = None
             else:
+                if tick % 5 == 0 and s.get("depth_m") is not None:
+                    partial = dict(control_tick=tick, regions=[])
+                    part_skill.scan(s, partial, observe_only=True)
+                    self.object_tracks.update(partial, parts_only=True)
                 self.remaining -= 1
                 return osc
         if self.remaining <= 1 or self.seq >= self.turns:

@@ -61,7 +61,7 @@ def _closing_sweep(forward, lateral, z, level, width):
     return None
 
 
-def _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected):
+def _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected, observations, observe_only):
     level = plane.z0_mm
     top = round(float(xyz[:, 2].max()))
     if not 26 <= top - level <= 90 or top > 260:
@@ -80,6 +80,23 @@ def _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected):
     counts["footprint"] += 1
     yaw = (round(angle) + (90 if b > a else 0) + 90) % 180 - 90
     if np.linalg.norm(np.r_[center, top] - hand) < 55 and (not tracking or top > hand[2] + 15):
+        return
+    # A missing or blocked closing path is not evidence of disappearance.
+    # Keep a visible material reference separate from every action candidate.
+    if observations is not None:
+        on_top = np.flatnonzero(xyz[:, 2] >= top - 10)
+        pivot = on_top[np.argmin(np.linalg.norm(xy[on_top] - center, axis=1))]
+        pixel = pixels[pivot].tolist()
+        m = scene_geometry._measurement(points, *pixel, hand)
+        if m.get("status") == "measured" and math.dist(center, m["xyz_mm"][:2]) <= 8:
+            observations.append(dict(
+                kind="elongated", width_mm=round(width), measurement=m, read_only=True,
+                raised_geometry=dict(
+                    depth_top_mm=top, length_mm=round(length), depth_width_mm=round(width),
+                    support_z_mm=level, bbox=list(box), measurement_pixel=pixel, read_only=True,
+                ),
+            ))
+    if observe_only:
         return
     # A ridge can be long, but the pad must close on a solid local span.
     along, across = ((xy - center) @ _frame(yaw)).T
@@ -160,7 +177,8 @@ def _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected):
     return None
 
 
-def discover(s, *, points=None, planes=None, tracking=False, counts=None, rejected=None):
+def discover(s, *, points=None, planes=None, tracking=False, counts=None, rejected=None,
+             observations=None, observe_only=False):
     """Find unlabelled contact poses in registered public depth, ordered by image location."""
     if s.get("depth_m") is None:
         return []
@@ -178,7 +196,8 @@ def discover(s, *, points=None, planes=None, tracking=False, counts=None, reject
         counts["planes"] += 1
         for xyz, pixels, box in _components(points, plane):
             counts["component"] += 1
-            if part := _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected):
+            if part := _part(plane, points, hand, xyz, pixels, box, tracking, counts, rejected,
+                             observations, observe_only):
                 out.append(part)
     return sorted(out, key=lambda r: tuple(r["measurement_pixel"]))
 

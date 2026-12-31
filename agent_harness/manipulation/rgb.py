@@ -107,9 +107,19 @@ def geometry(rgb, box):
     bottom = y + h - (0 if cut else pad)
     base = locate(u, bottom * 999 / 768, 0)
     dt = ray(u, top * 999 / 768)
-    estimate = (CAM[2] + dt[2] * (base[0] - CAM[0]) / dt[0]) * 0.5
     v = (top + bottom) / 2 * 999 / 768
-    z = int(round(np.clip(estimate * 1000, 16, 160)))
+    # Solve on the dominant horizontal component of the optical axis.
+    # In a nadir view silhouette height provides no vertical baseline, even
+    # away from the principal point. Below two native pixels of parallax,
+    # project the ray to the datum for indexing only, never to a grasp pose.
+    axis = int(np.argmax(abs(ROT[:2, 2])))
+    baseline = 2 * rig.SPAN / 256
+    observable = min(abs(ROT[axis, 2]), abs(dt[axis])) > baseline
+    if observable:
+        estimate = (CAM[2] + dt[2] * (base[axis] - CAM[axis]) / dt[axis]) * 0.5
+        z = int(round(np.clip(estimate * 1000, 16, 160)))
+    else:
+        z = 0
     xyz = locate(round(u), round(v), z)
     # Pinch span should describe the body at contact, not a bounding box
     # spanning the widest lip/handle and the full perspective skew.
@@ -135,7 +145,31 @@ def geometry(rgb, box):
         z_hint_mm=z,
         kind=kind,
         split=cut,
+        **({} if observable else dict(height_source="unobservable", contact_rejected=True)),
     )
+
+
+def _registered_height(region):
+    """Keep observed material separate from a lower, independently checked contact."""
+    if region.get("height_source") != "unobservable":
+        return
+    region.pop("edge_hypotheses", None)
+    m = region.get("measurement") or {}
+    if m.get("status") != "measured":
+        return
+    region.update(height_source="registered_surface", xyz_mm=m["xyz_mm"], z_hint_mm=m["xyz_mm"][2])
+    from .scene_geometry import comparable_contact
+
+    contact = region.get("depth_contact")
+    if not comparable_contact(region, contact):
+        return
+    point = rig.locate_mm(contact["u"], contact["v"], contact["height"])
+    if math.dist(point[:2], m["xyz_mm"][:2]) > 5 or contact["height"] >= m["xyz_mm"][2]:
+        return
+    # Keep only the checked pose. The generic RGB centre and synthetic
+    # angles cannot be inferred from the measurement of a visible point.
+    region.update(depth_only=True, height_source="registered_contact")
+    region.pop("contact_rejected", None)
 
 
 def png(img):
@@ -267,6 +301,7 @@ def observe(s):
     )
     draw = ImageDraw.Draw(sheet)
     for i, ((x, y, w, h, _), r) in enumerate(pairs):
+        _registered_height(r)
         r["id"] = i + 1
         a, b = round(r["u"] * 256 / 999), round(r["v"] * 256 / 999)
         pen.ellipse((a - 2, b - 2, a + 2, b + 2), outline="cyan", width=1)
@@ -284,9 +319,10 @@ def observe(s):
             pen.rectangle((sx - 3, sy - 3, sx + 3, sy + 3), outline="#fcaa32")
         left, up = i % 4 * 300, i // 4 * 324
         draw.rectangle((left + 3, up + 3, left + 296, up + 319), fill="#22334a")
+        height_label = "unknown" if r.get("height_source") == "unobservable" else f"~{r['z_hint_mm']}mm"
         draw.text(
             (left + 10, up + 4),
-            f"#{i + 1}    ({r['u']}, {r['v']})   ~{r['z_hint_mm']}mm",
+            f"#{i + 1}    ({r['u']}, {r['v']})   {height_label}",
             font=font,
             fill="cyan",
         )

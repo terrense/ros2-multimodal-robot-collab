@@ -147,6 +147,13 @@ def evidence(data):
     return dict(
         support_z_mm=[p["z0_mm"] for p in data.get("support_planes", [])],
         parts=[report(data, r) for r in regions if r.get("raised_geometry")],
+        visible_parts_without_pose=[
+            {"track": r.get("track"), "xyz_mm": r["measurement"]["xyz_mm"]}
+            for r in data.get("observed_parts", [])[:4]
+        ],
+        object_tracks=data.get("object_tracks"),
+        target=data.get("target_continuity"),
+        load=data.get("load_evidence"),
         blocked_parts=data.get("part_rejections", []),
         depth_input=bool(data.get("depth_available")),
         measured_regions=[r["id"] for r in regions if (r.get("measurement") or {}).get("status") == "measured"],

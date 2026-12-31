@@ -255,11 +255,14 @@ class ContactTrack:
         if sensors.get("depth_m") is None:
             return None
         if part is not None:
-            from .raised_contacts import discover
+            if part.get("shape"):
+                from .contact_shapes import discover
+            else:
+                from .raised_contacts import discover
 
             if type(args.get("lift")) is not int or args != dict(part["depth_contact"], lift=0):
                 return None
-            matches = [v for v in discover(sensors) if v["depth_contact"] == part["depth_contact"]]
+            matches = [v for v in discover(sensors) if v.get("depth_contact") == part["depth_contact"]]
             if len(matches) != 1 or matches[0] != part:
                 return None
             return cls(matches[0])
@@ -320,7 +323,10 @@ class ContactTrack:
     def nearby(self, tick, sensors):
         t, x, y = self.samples[-1]
         if self.part is not None:
-            from .raised_contacts import recheck
+            if self.part.get("shape"):
+                from .contact_shapes import recheck
+            else:
+                from .raised_contacts import recheck
 
             fresh = recheck(sensors, self.part)
             if fresh is None:

@@ -168,6 +168,8 @@ class TaskPlan:
         measured = m.get("motion_evidence") or {}
         self.evidence = {
             "tick": data.get("control_tick"),
+            "target_continuity": (data.get("target_continuity") or {}).get("status"),
+            "load_check": (data.get("load_evidence") or {}).get("next_check"),
             "match": (data.get("matches", {}).get("subject") or {}).get("status", "unknown"),
             "identity": (data.get("identity") or {}).get("status", "unknown"),
             **{k: measured[k] for k in ("load", "co_motion", "fault", "next_check") if k in measured},
