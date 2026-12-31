@@ -4,6 +4,8 @@ The reusable policy lives here. A simulator or real robot supplies the calibrate
 public RGB pair, end-effector pose, measured finger opening, time remaining and
 public instruction. There is no task registry, plan library or scoring hook.
 
+See [sensor evidence, structured tools and planner interfaces](../../docs/SYSTEM1_HARNESS.md).
+
 * Configure the public rig once before every episode. Use a separate process for
   concurrent robots. Normalize each raw measurement once. The shared controller
   emits one bounded 7-D OSC command at a time and accepts the next reading.

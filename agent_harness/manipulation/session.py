@@ -1,6 +1,7 @@
 """Persistent RUA over a synchronous RGB/arm sensor stream. No benchmark imports."""
 
 import contextvars
+import copy
 import json
 import os
 import queue
@@ -12,13 +13,14 @@ from pathlib import Path
 import numpy as np
 
 from agent_harness.agent.budgets import TURNS
-from agent_harness.manipulation import episode, focus, grounding, rgb
+from agent_harness.manipulation import action_review, episode, focus, grounding, rgb
 from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
 
 from .empty_view import EmptyViewHold
 from .model_transport import LocalModel
+from .scene_geometry import SurfaceObserver, comparable_contact
 from .visibility import CameraRecovery, VisibilityProbe
 
 
@@ -78,6 +80,8 @@ class Session:
         allow_camera_recovery=False,
     ):
         self.instruction = instruction
+        self.horizon = horizon
+        self.surfaces = SurfaceObserver()
         self.remaining = horizon
         self.turns = int(turns if turns is not None else os.getenv("RUA_MAX_TURNS", "6"))
         if not instruction or self.turns < 1 or self.remaining < 1:
@@ -129,14 +133,27 @@ class Session:
 
     def _sense(self, s):
         data, _ = rgb.observe(s)
+        tick = self.horizon - self.remaining
+        surfaces = self.surfaces.observe(s, data["regions"], tick)
+        if self.surfaces.motion_evidence:
+            data["surface_motion"] = self.surfaces.motion_evidence
         data.update(
             instruction=self.instruction,
+            control_tick=tick,
+            opening_source=s.get("opening_source", "unspecified"),
             depth_available=s.get("depth_m") is not None,
             xyz_mm=mm(s),
             wrist_yaw=Arm.measured_yaw(s),
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
         )
+        if isinstance(self.model, LocalModel) and self.model.structured_tools:
+            from .scene_geometry import PointReader
+
+            self.model.point_reader = None
+            if data["depth_available"]:
+                self.model.point_reader = PointReader(s, self.seq, tick)
+                data["landmarks"] = self.surfaces.landmarks(s["images"][0])
         if self.sim_press:
             data["sim_press"] = True
         if self.low is not None:
@@ -144,25 +161,57 @@ class Session:
                 execution=self.arm.receipt(),
                 stroke=dict(low_xyz_mm=self.low, lift_mm=data["xyz_mm"][2] - self.low[2]),
             )
-        if (
-            self.seq < self.turns and self.remaining > 0
+        can_review = (
+            self.seq < self.turns and self.remaining > 1
             and isinstance(self.model, LocalModel) and self.model.interface == "metric"
-        ):
+        )
+        # First verify the OLD referent on the new image. A different query
+        # cannot erase the last low, occluded approach or its load evidence.
+        raw = copy.deepcopy(data) if can_review else None
+        self.observer.enrich(s, data)
+        if can_review:
             revised = self.focus.update(data, self.observer.phrases, self.model)
             if revised:
                 # Rebuild visual references on the current frame. Keep the
                 # sensor history, decoder, controller and original task.
                 self.observer = grounding.Observer(self.engine, revised)
+                data = raw
+                self.observer.enrich(s, data)
                 self.log("refocus", attempts=len(self.focus.attempts), phrases=revised)
             if self.focus.attempts:
                 data["attempted_subjects"] = list(self.focus.attempts)
-        self.observer.enrich(s, data)
+        # Independent depth measurement does not license an arbitrary RGB
+        # offset. Bind a checked alternative to the subject in this frame.
+        if data["depth_available"]:
+            match = data.get("matches", {}).get("subject", {})
+            destination = data.get("matches", {}).get("destination", {})
+            for region in data["regions"]:
+                m = region.get("measurement") or {}
+                if m.get("finger_obstacle"):
+                    region["finger_obstacle"] = True
+                    region["grasp_hypotheses"] = []
+                    continue
+                a = m.get("alternative")
+                if (
+                    a and not region.get("depth_contact") and match.get("status") == "candidate"
+                    and match.get("best_id") == region["id"]
+                    and destination.get("best_id") != region["id"]
+                    and comparable_contact(region, a)
+                ):
+                    prior = region.get("grasp_hypotheses", [])
+                    region["grasp_hypotheses"] = [a, *(p for p in prior if p != a)][:3]
         if self.arm_layout is not None:
             data["arm_layout"] = self.arm_layout
+        if getattr(self.model, "skill_backend", None) is not None:
+            from .skill_backend import capture
+
+            self.model.skill_frame = capture(data, s.get("images", ()), self.seq)
         excluded = self.excluded.mark(s, data)
         avoided = grounding._destination_contacts(data)
         self.log(
             "observe",
+            capabilities=action_review.evidence(data),
+            surface_summary=surfaces,
             spatial_evidence=data.get("spatial_evidence"),
             regions=len(data["regions"]),
             depth_available=s.get("depth_m") is not None,
@@ -227,6 +276,7 @@ class Session:
         self.observer.remember(s, data, action, refined_region=region)
         self.focus.remember(action, data)
         self.log("dispatch", action=action)
+        self.log("effect_requested", control_tick=data["control_tick"], **vars(action_review.effect(action)))
         self.seq += 1
         self.low = mm(s)
         label = requested_digit(self.instruction, self.observer.phrases.get("subject"))
@@ -248,6 +298,8 @@ class Session:
             raise
 
     def _step(self, s):
+        if self.motion is not None:
+            self.surfaces.advance(s, self.horizon - self.remaining)
         if self.probe is not None and not self.probe.finished:
             if self.remaining <= 0:
                 self.close()
@@ -271,7 +323,11 @@ class Session:
             if self.remaining <= 0:
                 self.close()
                 return None
-            command = self.camera.step(s, self.arm.receipt())
+            try:
+                command = self.camera.step(s, self.arm.receipt())
+            except ValueError:
+                self.log("visibility_aborted", evidence=self.camera.evidence())
+                raise
             if command is not None:
                 self.arm.visibility_tick()
                 self.remaining -= 1
@@ -282,11 +338,12 @@ class Session:
                     osc=command.tolist(),
                 )
                 return command
-            self.log("visibility_restored", ticks=self.camera.ticks, retreated=self.camera.retreated)
+            self.log("visibility_restored", ticks=self.camera.ticks, retreated=self.camera.retreated,
+                     evidence=self.camera.evidence())
             if self.camera.retreated:
                 self.motion.close()
                 self.motion = None
-                self.arm.interrupt_for_visibility(s)
+                self.arm.interrupt_for_visibility(s, self.camera.evidence())
                 self.log("motion", receipt=self.arm.receipt(), low_xyz_mm=self.low)
             self.camera.clear()
         elif self.probe is not None and s["opening"] is None:
@@ -304,10 +361,14 @@ class Session:
             else:
                 self.remaining -= 1
                 return osc
-        if self.remaining <= 0 or self.seq >= self.turns:
+        if self.remaining <= 1 or self.seq >= self.turns:
             # The unchanged loop reads a post-action snapshot before deciding
             # that it has exhausted its turn budget. Never issue an extra call.
-            final = self._sense(s)
+            if self.remaining == 1 and self.seq < self.turns:
+                # Only a single wait(1) is possible. It cannot form a valid
+                # comparison. Leave the unused control tick in the ledger.
+                self.log("budget_tail", remaining=1)
+            final = self._sense(s) if self.observer is not None else None
             if self.seq >= self.turns:
                 self.backend.frames.put(final)
             self.close()

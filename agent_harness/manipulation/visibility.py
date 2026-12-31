@@ -1,5 +1,7 @@
 """Optional simulated OSC startup for a missing two-finger observation."""
 
+from collections import deque
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -109,6 +111,14 @@ class CameraRecovery:
     LIMIT = 7
 
     def __init__(self):
+        self._losses = deque(maxlen=4)
+        self._visible_ticks = 0
+        self.attempts = self.restored = 0
+        self._reset()
+
+    def _reset(self):
+        self._status = "idle"
+        self._similar = 0
         self.anchor = None
         self.ticks = 0
         self.confirming = None
@@ -143,6 +153,9 @@ class CameraRecovery:
     def remember(self, s, cmd, *, drive=None):
         if not self.ticks and s.get("opening") is not None:
             pos, rot = self._pose(s)
+            self._visible_ticks += 1
+            if self._visible_ticks > 2 * self.LIMIT:
+                self._losses.clear()
             # Only consecutive recoveries preserve a witnessed segment. Even
             # one ordinary intervening motion might have introduced a corner.
             applied = int(cmd[-1]) if drive is None else int(drive)
@@ -204,13 +217,53 @@ class CameraRecovery:
             self.unexpected_closure or self.anchor[2] - gap >= 0.015
         )
 
+    def evidence(self):
+        """Explain a visibility stop without treating it as a collision or a drop."""
+        e = dict(
+            status=self._status, attempts=self.attempts, restored=self.restored,
+            ticks=self.ticks, retraced=self.retreated, unexpected_closure=self.unexpected_closure,
+            recent_similar_losses=self._similar,
+            next_check="change_view_or_path" if self._similar else "verify_two_fingers",
+        )
+        if self._origin is not None:
+            e["observed_loss_delta_mm"] = np.rint(1000 * (self._origin - self.anchor[0])).astype(int).tolist()
+        e["opening_mm"] = self._confirmed_mm if self._status == "restored" else None
+        return e
+
+    def _remember_loss(self, p):
+        start = self.anchor[0]
+        delta = p - start
+        length = np.linalg.norm(delta)
+        if not 0.004 <= length <= 0.03:
+            return
+        direction = delta / length
+        # Only actual losses near the same observed origin and along the
+        # same measured direction count. Never generalize across the workspace.
+        self._similar = sum(bool(
+            np.linalg.norm(origin - start) <= 0.030 and direction @ prior >= 0.95
+        ) for origin, prior in self._losses)
+        self._losses.append((start, direction))
+
     def step(self, s, receipt):
         """Return a neutral or retracing control, or None to resume a fresh frame."""
+        try:
+            return self._recover(s, receipt)
+        except ValueError:
+            if self._status != "exhausted":
+                self._status = "aborted"
+            raise
+
+    def _recover(self, s, receipt):
         if self.anchor is None:
             raise ValueError("missing confirmed camera pose")
         p, r = self._pose(s)
         if not self.ticks:
             self._origin = p
+            self._status = "reacquiring"
+            self._visible_ticks = 0
+            self.attempts += 1
+            if s.get("opening_source") == "occluded" and self._open_transit(s, receipt):
+                self._remember_loss(p)
         if self._last is not None:
             prev, rot = self._last
             self._measured += (np.linalg.norm(p - prev), (r * rot.inv()).magnitude())
@@ -245,6 +298,9 @@ class CameraRecovery:
                     VisibilityProbe._point(p)
                     self._trail = self._trail[-2:] + [(p, r, gap, self._origin)]
                     self._restored = True
+                self._status = "restored"
+                self._confirmed_mm = round(float(gap) * 1000)
+                self.restored += 1
                 return None
             self.confirming = gap
             self._candidate = p, r
@@ -277,11 +333,12 @@ class CameraRecovery:
                         cmd[3:6] = dr * fraction / 0.3
                         self.retreated = True
         if self.ticks >= self.LIMIT:
+            self._status = "exhausted"
             raise ValueError("visual recovery exhausted")
         self.ticks += 1
         return cmd
 
     def clear(self):
         trail = self._trail if self._restored else []
-        self.__init__()
+        self._reset()
         self._trail = trail

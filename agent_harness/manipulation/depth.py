@@ -130,6 +130,74 @@ def _caps(s):
         )
 
 
+def _reliefs(s, *, points=None, tracking=False):
+    """Measure compact non-planar ridges over a fully observed table.
+
+    This is separate from _caps. A curved patch need not pass a flat-top
+    test, but an incomplete outline, a rim with an unsupported centre,
+    or either invisible finger corridor disqualifies it as a new contact.
+    """
+    from .scene_geometry import corridors_observed
+
+    if points is None:
+        points = _points(s["depth_m"])
+    z = points[:, :, 2]
+    raised = ((z >= 26) & (z <= 260)).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(raised)
+    kernel = np.ones((3, 3), np.uint8)
+    for label in np.argsort(-stats[1:, 4])[:32] + 1:
+        x, y, w, h, count = map(int, stats[label])
+        if count < 36 or min(w, h) < 5 or min(x, y, 256 - x - w, 256 - y - h) < 6:
+            continue
+        roi = np.s_[y - 5:y + h + 5, x - 5:x + w + 5]
+        mask = labels[roi] == label
+        heights = z[roi][mask]
+        top = round(float(np.max(heights)))
+        low = round(float(np.min(heights)))
+        if not 8 <= top - low <= 36:
+            continue
+        rim = cv2.dilate(mask.astype(np.uint8), kernel, iterations=4).astype(bool) & ~mask
+        # No interpolated depths or elevated supports in the alternate path.
+        if not np.all(np.abs(z[roi][rim]) <= 15):
+            continue
+        xy = np.ascontiguousarray(points[roi][mask, :2])
+        center, (a, b), angle = cv2.minAreaRect(xy)
+        short, long = sorted((a, b))
+        if not 12 <= short <= 66 or not 1.3 * short <= long <= min(155, 5 * short):
+            continue
+        if cv2.contourArea(cv2.convexHull(xy)) < 0.76 * short * long:
+            continue
+        # Demand solid occupied bands across the centre of the opposing
+        # finger sweep. A convex hull alone would bridge a hollow handle.
+        yaw = (round(angle) + (90 if b > a else 0) + 90) % 180 - 90
+        c, sn = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+        along, across = ((xy - center) @ [[c, -sn], [sn, c]]).T
+        middle = abs(along) <= 0.2 * long
+        band = np.histogram(across[middle], bins=5, range=(-short / 2, short / 2))[0]
+        if band.min() < 2 or np.min(np.linalg.norm(xy - center, axis=1)) > 0.15 * short:
+            continue
+        if not tracking and np.linalg.norm(np.r_[center, top] - 1000 * np.asarray(s["pos"])) < 55:
+            continue
+        height = max(21, low - 10)
+        u, v = project([center[0] / 1000, center[1] / 1000, height / 1000], 999)
+        if not (0 <= u <= 999 and 0 <= v <= 999):
+            continue
+        xyz = rig.locate_mm(u, v, height)
+        if not all(lo <= n <= hi for n, (lo, hi) in zip(xyz, rig.LIMITS, strict=True)):
+            continue
+        if np.linalg.norm(xyz[:2] - np.asarray(center)) > 3:
+            continue
+        if _finger_obstacle(points, xyz[:2], yaw, height, top):
+            continue
+        if not corridors_observed(points, xyz[:2], yaw, height):
+            continue
+        yield dict(
+            depth_contact=dict(u=u, v=v, height=height, yaw=yaw),
+            depth_width_mm=round(short), depth_top_mm=top, support_z_mm=0,
+            length_mm=round(long), xyz_mm=xyz, finger_obstacle=False, measured_relief=True,
+        )
+
+
 def add_contacts(s, pairs):
     """Keep RGB identities stable. Attach only unambiguous overlapping contacts."""
     added = []
@@ -153,7 +221,30 @@ def add_contacts(s, pairs):
         elif len(added) < 4:
             cap["depth_only"] = True
             added.append((box, cap))
-    return pairs + added
+    from .scene_geometry import annotate
+
+    result = pairs + added
+    if not result:
+        return result
+    points = _points(s["depth_m"])
+    proposals = {}
+    if any("depth_contact" not in r for _, r in pairs):
+        for cap in _reliefs(s, points=points):
+            a = cap["depth_contact"]
+            u, v = a["u"] * 768 / 999, a["v"] * 768 / 999
+            candidates = [
+                r for (x, y, w, h, _), r in result
+                if abs(u - x - w / 2) < 0.4 * w and abs(v - y - h / 2) < 0.4 * h
+            ]
+            if len(candidates) != 1:
+                continue
+            r = candidates[0]
+            if r.get("surface") or r.get("center_span_exceeds_jaw") or r.get("finger_obstacle"):
+                continue
+            # Ambiguity in either direction disqualifies the association.
+            proposals[id(r)] = cap if id(r) not in proposals else None
+    annotate(points, 1000 * np.asarray(s["pos"]), result, proposals)
+    return result
 
 
 class ContactTrack:
@@ -170,6 +261,8 @@ class ContactTrack:
                 return None
             args = {k: v for k, v in args.items() if k != "lift"}
         matches = [r for _, r in _caps(sensors) if r["depth_contact"] == args]
+        if not matches:
+            matches = [r for r in _reliefs(sensors) if r["depth_contact"] == args]
         return cls(matches[0]) if len(matches) == 1 else None
 
     def __init__(self, cap):
@@ -177,12 +270,27 @@ class ContactTrack:
         self.top = cap["depth_top_mm"]
         self.support = cap.get("support_z_mm", 0)
         self.yaw = cap["depth_contact"]["yaw"]
+        self.measured_relief = cap.get("measured_relief", False)
+        self.length = cap.get("length_mm")
+        self.height = cap["depth_contact"]["height"]
         self.samples = [(0, *cap["xyz_mm"][:2])]
         self.obstructed = int(cap.get("finger_obstacle", False))
         self.lost = False
         self.ambiguous = False
 
     def observe(self, tick, sensors):
+        if self.measured_relief:
+            if self.lost:
+                return
+            if tick != self.samples[-1][0] + 1 or sensors.get("depth_m") is None:
+                self.ambiguous = self.lost = True
+                return
+            fresh = self.nearby(tick, sensors)
+            if len(fresh) != 1:
+                self.ambiguous = self.lost = True
+                return
+            self.samples.append((tick, *fresh[0]["xyz_mm"][:2]))
+            return
         if self.lost or tick % 3:
             return
         t = self.samples[-1][0]
@@ -201,6 +309,16 @@ class ContactTrack:
 
     def nearby(self, tick, sensors):
         t, x, y = self.samples[-1]
+        if self.measured_relief:
+            return [
+                r for r in _reliefs(sensors, tracking=True)
+                if abs(r["length_mm"] - self.length) <= 5
+                and abs(r["depth_width_mm"] - self.width) <= 5
+                and abs(r["depth_top_mm"] - self.top) <= 4
+                and abs(r["depth_contact"]["height"] - self.height) <= 3
+                and abs((r["depth_contact"]["yaw"] - self.yaw + 90) % 180 - 90) <= 8
+                and np.linalg.norm(np.subtract(r["xyz_mm"][:2], (x, y))) <= 6
+            ]
         return [
             r for _, r in _caps(sensors)
             if abs(r["depth_width_mm"] - self.width) <= 5

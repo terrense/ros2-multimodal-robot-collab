@@ -215,6 +215,8 @@ def _unverified_substitutes(data):
 
 
 def actions(request, *, rejected=None):
+    from . import action_review
+
     data = request["view"]["data"]
     result = {}
     memory = request.get("memory")
@@ -294,6 +296,8 @@ def actions(request, *, rejected=None):
                 why = jaw
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
+            elif action_review.exhausted(request, action):
+                why = "repeated_unverified_contact"
             elif action["skill"] == "grasp" and action["args"] in destination:
                 why = "destination_conflict"
             elif action["skill"] == "grasp" and action["args"] in unverified:

@@ -218,6 +218,10 @@ class MovingContactTrack:
         primary = ContactTrack.start(sensors, args)
         if primary is None:
             return None
+        if primary.measured_relief:
+            # No partial-view extrapolation for a newly proposed non-flat
+            # contact. The entire measured footprint must remain supported.
+            return cls(primary, args["height"], None)
         tops = list(_visible_tops(
             _points(sensors["depth_m"]), primary.top, primary.width, primary.yaw,
             primary.samples[0][1:], 4, primary.support,
@@ -236,6 +240,21 @@ class MovingContactTrack:
     @property
     def samples(self):
         return self.primary.samples
+
+    @property
+    def measured_relief(self):
+        return self.primary.measured_relief
+
+    def confirmed(self, tick, goal):
+        """Require a second observation and a fresh fix before descending or closing."""
+        if not self.measured_relief or self.lost or self.ambiguous or self.obstructed:
+            return False
+        stamp, x, y = self.samples[-1]
+        return (
+            len(self.samples) >= 2 and stamp == tick
+            and math.dist((x, y), (1000 * goal[0], 1000 * goal[1])) <= 5
+            and abs(self.height - 1000 * goal[2]) <= 3
+        )
 
     @property
     def obstructed(self):
@@ -258,6 +277,9 @@ class MovingContactTrack:
         return self.primary.descent_reference(tick)
 
     def observe(self, tick, sensors):
+        if self.measured_relief:
+            self.primary.observe(tick, sensors)
+            return
         if self.lost or tick % 3:
             return
         after_partial = self.last_partial is not None and self.last_partial > self.last_full

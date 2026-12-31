@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from . import feedback, rig
+from . import feedback, motion_evidence, rig
 from .tracking import OpeningTracker
 from .vision import locate
 
@@ -46,10 +46,14 @@ class Arm:
         self._track = None
         self._requested_label = self._last_label = None
         self._fixed_attitude = None
+        self._hidden_path = self._avoid_path = None
 
     def receipt(self):
         """Detached integer telemetry. 'reached' does not imply task success."""
-        return deepcopy(self._report)
+        record = deepcopy(self._report)
+        if record:
+            record["motion_evidence"] = motion_evidence.describe(record)
+        return record
 
     def _orientation_error(self, s):
         ref = self._fixed_attitude
@@ -85,6 +89,9 @@ class Arm:
             self._fixed_attitude = Rotation.from_quat(s["quat"])
         else:
             self._fixed_attitude = None
+        if stage != self._report.get("stage") or stage == "guard":
+            self._report.pop("residuals_mm_mrad", None)
+            self._report["stage_goal_mm"] = _millimetres(goal)
         self._report.update(stage=stage, target_mm=_millimetres(goal))
         self._read(s)
 
@@ -95,10 +102,54 @@ class Arm:
         stages = self._report["stage_steps"]
         stages["visibility"] = stages.get("visibility", 0) + 1
 
-    def interrupt_for_visibility(self, s):
+    def interrupt_for_visibility(self, s, evidence=None):
         """The servo moved back to a verified viewpoint. Replan from this pose."""
         self._read(s)
+        self._report.pop("residuals_mm_mrad", None)
         self._report.update(status="blocked", visibility_retreat=True)
+        if evidence:
+            self._report["visibility"] = deepcopy(evidence)
+            if (
+                evidence.get("status") == "restored" and evidence.get("recent_similar_losses")
+                and self._report["opening_mm"] >= self.OPEN_MM
+                and self._report["stage"] in {"transit", "move"}
+            ):
+                self._hidden_path = (
+                    self._report["stage"], self._report["actual_mm"], self._report["target_mm"],
+                    self.yaw, evidence.get("observed_loss_delta_mm")
+                )
+
+    def _repeats_hidden_path(self, s, stage):
+        # Refuse only the immediate replay of a repeatedly hidden approach.
+        # A view change, different hand target or new approach remains possible.
+        if self._avoid_path is None or s.get("absolute_pose_servo") is not True:
+            return False
+        previous, start, goal, yaw, loss = self._avoid_path
+        if (
+            previous != stage
+            or np.linalg.norm(np.subtract(start, self._report["actual_mm"])) > 5
+            or np.linalg.norm(np.subtract(goal, self._report["target_mm"])) > 8
+        ):
+            return False
+        if yaw == self.yaw:
+            return True
+        # Changing the final grasp yaw alone still crosses the same lost
+        # segment on a long approach. An explicit turn remains available.
+        if stage != "transit" or self._report["skill"] != "grasp" or loss is None:
+            return False
+        travel = np.subtract(goal, start)
+        length = np.linalg.norm(loss)
+        return (
+            0 < 2 * length <= np.linalg.norm(travel[:2])
+            and travel @ loss >= 0.95 * np.linalg.norm(travel) * length
+        )
+
+    def _confirm_relief(self, goal):
+        if getattr(self._track, "measured_relief", False) and not self._track.confirmed(
+            self._report["steps"], goal
+        ):
+            self._report["relief_unconfirmed"] = True
+            raise _Stop("blocked")
 
     def _left(self):
         return np.inf if self._budget is None else self._budget - self._report["steps"]
@@ -213,6 +264,17 @@ class Arm:
         goal = np.asarray(xyz, dtype=float)
         self._stage(s, stage, goal)
         self._check_bounds(goal)
+        window = motion_evidence.ResidualWindow(self._report["target_mm"])
+        self._report.update(window.export())
+        if (
+            self._report["steps"] == 0 and self._track is None and follow is None
+            and not s.get("carried") and self.grip <= 0
+            and self._report["opening_mm"] >= self.OPEN_MM
+            and self._repeats_hidden_path(s, stage)
+        ):
+            self.yaw = self._avoid_path[3]
+            self._report["visibility_path_repeated"] = True
+            raise _Stop("blocked")
         # Slow down on final approach with a possible payload. Two samples
         # inside tolerance can still reflect a fast crossing, not a hold.
         # A view adjustment can carry the same load as an explicit release.
@@ -241,6 +303,7 @@ class Arm:
             # Sample zero is closure. The next entries are measured replies.
             self._report["lift_z_gap_mm"] = []
             self._report["ramped_lift"] = self.ramped_lift
+            witness = motion_evidence.LiftWitness(s)
         # Rate-limited joints may need longer on a tall approach. Permit one
         # bounded extension only while fresh samples show actual progress.
         cap = limit
@@ -288,6 +351,8 @@ class Arm:
                 self._check_bounds(goal)
                 self._stage(s, stage, goal)
                 self._report["correction_mm"] = [*np.rint(correction).astype(int).tolist(), 0]
+            window.observe(self._report)
+            self._report.update(window.export())
             if lifting:
                 z = float(s["pos"][2])
                 rising = rising + 1 if z - last_z >= 0.0003 else 0
@@ -305,6 +370,9 @@ class Arm:
                     self._report["transport_gap_lost"] = True
                     raise _Stop("empty_closure" if gap <= self.EMPTY_MM else "close_unconfirmed")
             if lifting:
+                rise_mm = round((z - start_z) * 1000)
+                witness.observe(s, rise_mm)
+                self._report["co_motion"] = witness.result()
                 # A rapidly shrinking aperture *inside* the admissible range
                 # can precede an empty close. Use a short window so that slow
                 # compression or a one-mm quantisation step cannot latch it.
@@ -319,6 +387,16 @@ class Arm:
                     self._report.setdefault(
                         "lift_brake_at_mm", [self._report["actual_mm"][2], gap]
                     )
+                elif (
+                    not self._report.get("lift_brake_at_mm") and 0 <= rise_mm <= 30
+                    and len(recent_gaps) == 3 and recent_gaps[0] > recent_gaps[1] > gap
+                    and initial_gap - gap >= max(4, (initial_gap + 4) // 5)
+                ):
+                    # A slow but sustained squeeze can escape the three-frame
+                    # drop test. Use the existing bounded settle/brake envelope.
+                    brake = 4
+                    self._report["lift_brake_at_mm"] = [self._report["actual_mm"][2], gap]
+                    self._report["cumulative_gap_brake"] = True
                 if brake:
                     stable = 0
             dp = goal - s["pos"]
@@ -347,6 +425,13 @@ class Arm:
             stable = stable + 1 if near else 0
             if stable >= 2:
                 return s
+            if (
+                not near and stage in {"transit", "move"} and not placing and not self.contact_only
+                and follow is None and self._track is None and not s.get("carried")
+                and self._report["opening_mm"] >= self.OPEN_MM and window.separating()
+            ):
+                self._report["pose_separating"] = True
+                raise _Stop("blocked")
             # Account for a turn in place as progress. A stationary or oscillating
             # pose outside tolerance cannot be converted into a completed phase.
             distance = float(np.linalg.norm(dp)) + 0.05 * angle
@@ -613,6 +698,7 @@ class Arm:
             raise _Stop("out_of_bounds") from exc
         if goal[2] >= rig.CAM[2]:
             raise _Stop("out_of_bounds")
+        self._report["requested_mm"] = _millimetres(goal)
         self._stage(s, "guard", goal)
         self._check_bounds(start)
         self._check_bounds(goal)
@@ -720,6 +806,7 @@ class Arm:
             return
         if name == "move":
             goal = start + np.array([a[k] for k in "xyz"]) / 1000
+            self._report["requested_mm"] = _millimetres(goal)
             self._report["estimated_steps"] = self._travel_steps(start, goal)
             self._stage(s, "move", goal)
             self._require(self._report["estimated_steps"])
@@ -731,6 +818,7 @@ class Arm:
         grasp = name == "grasp"
         x, y, z = locate(a["u"], a["v"], a["height"])
         goal = np.array([x, y, max(self.MIN_GRASP_Z, z) if grasp else z + a["clearance"] / 1000])
+        self._report["requested_mm"] = _millimetres([x, y, z] if grasp else goal)
         travel = max(0.216, z + 0.09, goal[2], start[2])
         hover = np.array([x, y, travel])
         raised = np.array([*start[:2], travel]) if start[2] < travel - 0.02 else start
@@ -796,7 +884,7 @@ class Arm:
                 s = yield from self.target(
                     s, hover, stage="transit", reserve=reserve, grip=transit_grip, follow=follow
                 )
-            elif s.get("images"):
+            elif s.get("images") and not getattr(self._track, "measured_relief", False):
                 from .rgb import refine
 
                 original = np.array([x, y, z])
@@ -812,6 +900,9 @@ class Arm:
                     )
             if self._report["opening_mm"] < self.OPEN_MM:
                 raise _Stop("open_unconfirmed")
+            if follow is not None and getattr(self._track, "measured_relief", False):
+                goal[:2] = hover[:2]
+            self._confirm_relief(goal)
             if follow is not None:
                 # Exactly one handoff after reaching hover. Never renew the
                 # reference while descending, extrapolating or retrying.
@@ -836,6 +927,8 @@ class Arm:
             yield from self._jaw(s, False, opening_steps, goal)
             return
         self._require(reserve)
+        self._confirm_relief(goal)
+        self._report["contact_goal_mm"] = _millimetres(goal)
         s = yield from self._jaw(s, True, closing_steps, goal, lift=lift)
         if self._report["opening_mm"] <= self.EMPTY_MM:
             raise _Stop("empty_closure")
@@ -854,6 +947,7 @@ class Arm:
         if remaining is not None and (type(remaining) is not int or remaining < 1):
             raise ValueError("remaining must be a positive integer or None")
         self._budget = remaining
+        self._avoid_path, self._hidden_path = self._hidden_path, None
         self._last_label = None
         self._requested_label = requested_label
         self._track = None

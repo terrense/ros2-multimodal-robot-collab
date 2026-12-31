@@ -8,7 +8,16 @@ import json
 import math
 from dataclasses import dataclass
 
-from . import compact, contact_proposal, feedback, grounding, protocol, rig
+from . import (
+    action_review,
+    compact,
+    contact_proposal,
+    feedback,
+    grounding,
+    protocol,
+    rig,
+    structured_tools,
+)
 
 
 def _xyz(args):
@@ -104,6 +113,8 @@ class Plan:
     options: list
     ids: list
     origin: str
+    seal: str | None = None
+    explicit_inspect: bool = False
 
 
 def _schema(names):
@@ -198,6 +209,9 @@ def _anchors(request):
     d = request["view"]["data"]
     allowed = grounding.actions(request)
     ordered = sorted(allowed.items(), key=lambda pair: -_rank(d, *pair))
+    sites = action_review.verified_sites(request)
+    if sites:
+        ordered.sort(key=lambda pair: bool(action_review.repeats(sites, pair[1])))
     # Change the representative of a silhouette only when the current frame
     # offers a checked alternative. Preserve ranking between distinct objects.
     if misses := feedback.recent_misses(request):
@@ -261,6 +275,7 @@ def context(request, anchors):
         "workspace_limits_mm": rig.LIMITS,
         "depth": bool(d.get("depth_available")),
         "load": compact.hold_state(d),
+        "failed_sites": action_review.verified_sites(request),
         "remaining": d["remaining"],
         "subject_hint": _match(d, "subject"),
         "receiver_hint": _match(d, "destination"),
@@ -324,6 +339,13 @@ def context(request, anchors):
             if k in old
         }
         info["failure_memory"] = [f["suspect"] for f in request["memory"]["failures"][-3:]]
+        info["next_check"] = action_review.priority(old)
+        if trace := old.get("motion_evidence"):
+            info["execution"]["evidence"] = {
+                k: trace[k] for k in ("fault", "next_check", "position_trend", "rotation_trend",
+                                      "load", "co_motion", "xy_error_mm", "z_error_mm") if k in trace
+            }
+            info["next_check"] = trace.get("next_check", info["next_check"])
     return info
 
 
@@ -347,6 +369,8 @@ def compile_tool(request, anchors, reply, *, fixed=False):
     if fixed and (name in {"translate", "turn"} or any((dx, dy, dz, turn))):
         raise ValueError("revision requires an unmodified anchor")
     if not any((dx, dy, dz, turn)) and name not in {"translate", "turn"}:
+        if action_review.exhausted(request, base):
+            raise ValueError("repeated failed contact without new evidence")
         if compact.redundant_jaw(request, base):
             raise ValueError("redundant jaw command")
         if feedback.repeats_stall(request, base):
@@ -416,6 +440,8 @@ def compile_tool(request, anchors, reply, *, fixed=False):
     else:
         raise ValueError("this tool requires zero offsets")
     action = protocol.interpret(json.dumps(action))
+    if action_review.exhausted(request, action):
+        raise ValueError("repeated failed contact without new evidence")
     if feedback.outside(d, action) or feedback.lower_bound(d, action) > d["remaining"]:
         raise ValueError("workspace or command budget")
     if feedback.repeats_stall(request, action):
@@ -478,7 +504,9 @@ def _shallower(request, rid, first):
 
 
 def propose(model, request):
+    snapshot = action_review.signature(request["view"], [], [])
     anchors, ordered = _anchors(request)
+    structured = getattr(model, "structured_tools", False)
     prompt = (
         "Use the current robot tools. Choose an anchor and integer offsets in work-frame mm, "
         "dyaw in degrees. Default offsets are zero. translate needs a nonzero vector "
@@ -534,8 +562,12 @@ def propose(model, request):
     schema = _schema(list(anchors))
     separate = None
     for attempt in range(2):
-        raw = model.call("proposal", prompt, info, schema)
+        raw = ""
         try:
+            if structured:
+                raw = structured_tools.propose(model, request, anchors, info, retry=bool(attempt))
+            else:
+                raw = model.call("proposal", prompt, info, schema)
             rid, first = compile_tool(request, anchors, raw, fixed=bool(attempt))
             break
         except ValueError as exc:
@@ -583,10 +615,13 @@ def propose(model, request):
     d = request["view"]["data"]
     # Keep the autonomous contact mechanism available even with no pick slot.
     region = None if contact_only or feedback.inspect_shortfall(request) else contact_proposal.opportunity(request)
-    if region and origin == "anchor" and model.refine_enabled and len(options) < 3:
+    if (region and origin == "anchor" and model.refine_enabled and len(options) < 3
+            and not (structured and first["skill"] == "wait")):
         raw = model.call("contact", *contact_proposal.describe(request, region))
         try:
             extra = contact_proposal.resolve(request, raw, dict(ordered))
+            if action_review.exhausted(request, extra):
+                raise ValueError("repeated failed contact without new evidence")
         except ValueError as exc:
             model.log("contact_proposal", accepted=False, reason=str(exc)[:70])
         else:
@@ -639,6 +674,10 @@ def propose(model, request):
             continue
         options.append(action)
         ids.append(_id(key))
+    if structured:
+        options, ids = structured_tools.diversify(request, options, ids, ordered, _id)
+    if action_review.signature(request["view"], [], []) != snapshot:
+        raise ValueError("sensor frame changed while proposing")
     # Rank only at comparison time, without disclosing the proposal source.
     model.log(
         "tool_proposal",
@@ -647,7 +686,9 @@ def propose(model, request):
         subject=_match(d, "subject"),
         anchor=rid,
     )
-    return Plan(request["view"], options, ids, origin)
+    return Plan(request["view"], options, ids, origin,
+                action_review.signature(request["view"], options, ids),
+                structured and first["skill"] == "wait")
 
 
 def retry_schema(anchors, raw=None, data=None):
@@ -659,15 +700,32 @@ def retry_schema(anchors, raw=None, data=None):
     return schema
 
 
+def choice_index(answer, indices):
+    """Decode against the actual presentation order, never the insertion order."""
+    if (
+        len(indices) not in (2, 3)
+        or sorted(indices) != list(range(len(indices)))
+        or not isinstance(answer, dict) or set(answer) != {"choice"}
+        or answer["choice"] not in list("ABC"[:len(indices)])
+    ):
+        raise ValueError("invalid physical comparison")
+    return indices["ABC".index(answer["choice"])]
+
+
 def select(model, request, plan):
     if plan.view is not request["view"] or plan.options != request["proposed"]:
         raise ValueError("stale or substituted physical choice")
+    if plan.seal and plan.seal != action_review.signature(plan.view, plan.options, plan.ids):
+        raise ValueError("stale sensor frame or mutated proposal")
+    structured = getattr(model, "structured_tools", False)
     d = request["view"]["data"]
     branches = (request.get("comparison") or {}).get("branches")
     misses = feedback.recent_misses(request)
     items = []
     for i, (a, rid) in enumerate(zip(plan.options, plan.ids, strict=True)):
         item = _description(a, rid)
+        if structured:
+            item["verify"] = action_review.effect(a).check
         if d.get("arm_layout") and a["skill"] in {"grasp", "release", "press"}:
             item["extra_reach_mm"] = _cross_reach(d, a)
         if branches:
@@ -680,8 +738,13 @@ def select(model, request, plan):
             item["previous_failure_distance_mm"] = _retry_distance(d, a)
             if misses:
                 item["repeats_contact"] = feedback.similar_contact(misses, a)
+            if matched := action_review.repeats(action_review.verified_sites(request), a):
+                item["repeats_contact"] = True
+                item["failed_similar"] = len(matched)
             pose = {k: v for k, v in a["args"].items() if k != "lift"}
             item["depth_measured"] = any(pose == r.get("depth_contact") for r in d["regions"])
+            if any(pose == (r.get("measurement") or {}).get("alternative") for r in d["regions"]):
+                item["measured_alternative"] = True
         if a["skill"] == "press":
             item["matches_subject"] = rid is not None and rid == _match(d, "subject")
             item["contact_axis"] = "down_then_retract"
@@ -750,15 +813,23 @@ def select(model, request, plan):
             "If no safe contact matches the goal, inspect or reposition. "
             "Prefer a matching subject and nonnegative fit. Output the letter only in JSON."
         )
-    raw = model.call("selection", question, payload, schema)
-    answer = protocol.parse(raw)
-    if (
-        not isinstance(answer, dict)
-        or set(answer) != {"choice"}
-        or answer["choice"] not in list(labels)
-    ):
-        raise ValueError("invalid physical comparison")
-    index = indices[labels.index(answer["choice"])]
+    inspect = next((i for i, a in enumerate(plan.options) if a["skill"] == "wait"), None)
+    if structured and inspect is not None:
+        payload["decline_all"] = "inspect"
+        schema["properties"]["choice"]["enum"].append("inspect")
+        question += " If none is justified, choose inspect for a fresh observation without contact."
+    if plan.explicit_inspect and inspect is not None:
+        # Honor a request for fresh evidence. There is no need for a second
+        # language call to confirm a non-contact, budgeted observation.
+        answer = {"choice": "inspect"}
+    else:
+        answer = protocol.parse(model.call("selection", question, payload, schema))
+    if structured and inspect is not None and answer == {"choice": "inspect"}:
+        answer = {"choice": labels[indices.index(inspect)]}
+        model.log("observation_requested", frame=request["view"]["seq"])
+    if plan.seal and plan.seal != action_review.signature(plan.view, plan.options, plan.ids):
+        raise ValueError("proposal changed during comparison")
+    index = choice_index(answer, indices)
     model.log(
         "tool_selection",
         selected=index,

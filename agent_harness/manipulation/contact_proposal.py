@@ -7,12 +7,14 @@ were never proposed by a detector. Only the normal controller sends commands.
 import json
 import math
 
-from . import compact, feedback, protocol, rig
+from . import action_review, compact, feedback, protocol, rig
 
 
 def opportunity(request):
     d = request["view"]["data"]
     if "memory" not in request or d.get("depth_available"):
+        return None
+    if feedback.displaced_subject(request) or feedback.inspect_shortfall(request):
         return None
     if compact.hold_state(d) in {"uncertain", "supported"} or d.get("carried"):
         return None
@@ -174,4 +176,6 @@ def resolve(request, raw, choices):
     old = context.get("prior_pick_mm")
     if old and math.dist(rig.locate_mm(u, v, z)[:2], old[:2]) <= rig.XY_TOL_MM:
         raise RetryContact("same site", obj)
+    if feedback.repeats_stall(request, action) or action_review.exhausted(request, action):
+        raise ValueError("failed approach needs new evidence or a different path")
     return action
