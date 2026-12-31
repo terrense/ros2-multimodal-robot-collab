@@ -42,7 +42,7 @@ def _pixel(u, v):
     return round(u * 256 / 999 - 0.5), round(v * 256 / 999 - 0.5)
 
 
-def _measurement(points, x, y, hand):
+def _measurement(points, x, y, hand, *, allow_near_hand=False):
     """Require a locally coherent registered return at the requested pixel."""
     import cv2
     import numpy as np
@@ -60,7 +60,7 @@ def _measurement(points, x, y, hand):
     # Objects may enter the work area later. Retain a measured point outside
     # the motion limits, but make its ineligibility explicit to the planner.
     inside = all(lo <= n <= hi for n, (lo, hi) in zip(anchor, rig.LIMITS, strict=True))
-    if np.linalg.norm(anchor - hand) < 55:
+    if not allow_near_hand and np.linalg.norm(anchor - hand) < 55:
         return unknown("near_hand")
     patch = points[y - 3:y + 4, x - 3:x + 4]
     # Select a connected layer containing the measured centre. In particular,
@@ -106,10 +106,11 @@ def measure(sensors, u, v):
 class PointReader:
     """One immutable public depth snapshot. No reference to the sensor source."""
 
-    def __init__(self, sensors, seq, tick):
+    def __init__(self, sensors, seq, tick, *, planes=None):
         import numpy as np
 
         self.seq, self.tick = seq, tick
+        self.planes = planes
         self.calibration = (rig.CAM, rig.ROT, rig.SPAN)
         self.depth = np.array(sensors["depth_m"], copy=True)
         self.depth.setflags(write=False)
@@ -127,6 +128,10 @@ class PointReader:
         if not self.current(view):
             raise ValueError("stale point query")
         sample = measure(dict(pos=self.hand, depth_m=self.depth), u, v)
+        if self.planes is not None and sample["status"] == "measured":
+            from .support_surfaces import relative
+
+            sample["support"] = relative(self.planes, sample["xyz_mm"])
         return dict(source_tick=self.tick, uv=[u, v], surface=sample, measured_contact=False)
 
 

@@ -44,6 +44,7 @@ class Arm:
         self.yaw = 0
         self._report = {}
         self._track = None
+        self._part = None
         self._requested_label = self._last_label = None
         self._fixed_attitude = None
         self._hidden_path = self._avoid_path = None
@@ -148,6 +149,18 @@ class Arm:
         if getattr(self._track, "measured_relief", False) and not self._track.confirmed(
             self._report["steps"], goal
         ):
+            self._report["relief_unconfirmed"] = True
+            raise _Stop("blocked")
+
+    def _verify_part(self, s, *, closing):
+        if self._part is None:
+            return
+        from .part_skill import wrist_check
+
+        current = self._track.primary.part
+        check = wrist_check(s, current, self.measured_yaw(s), closing=closing)
+        self._report["part_at_closure" if closing else "part_at_hover"] = check
+        if check["reason"] != "verified":
             self._report["relief_unconfirmed"] = True
             raise _Stop("blocked")
 
@@ -853,7 +866,15 @@ class Arm:
             if s.get("depth_m") is not None:
                 from .tracking import MovingContactTrack as ContactTrack
 
-                self._track = ContactTrack.start(s, a)
+                if self._part is not None:
+                    self._track = ContactTrack.start(s, a, part=self._part)
+                    if self._track is None:
+                        self._report["relief_unconfirmed"] = True
+                        raise _Stop("blocked")
+                    self._report["part_support_z_mm"] = self._part["support_z_mm"]
+                    self._report["part_top_z_mm"] = self._part["depth_top_mm"]
+                else:
+                    self._track = ContactTrack.start(s, a)
                 if self._track is not None and self._track.obstructed:
                     self._report["finger_obstacle"] = True
                     raise _Stop("blocked")
@@ -903,6 +924,7 @@ class Arm:
             if follow is not None and getattr(self._track, "measured_relief", False):
                 goal[:2] = hover[:2]
             self._confirm_relief(goal)
+            self._verify_part(s, closing=False)
             if follow is not None:
                 # Exactly one handoff after reaching hover. Never renew the
                 # reference while descending, extrapolating or retrying.
@@ -928,6 +950,7 @@ class Arm:
             return
         self._require(reserve)
         self._confirm_relief(goal)
+        self._verify_part(s, closing=True)
         self._report["contact_goal_mm"] = _millimetres(goal)
         s = yield from self._jaw(s, True, closing_steps, goal, lift=lift)
         if self._report["opening_mm"] <= self.EMPTY_MM:
@@ -937,7 +960,7 @@ class Arm:
             return
         yield from self.target(s, [x, y, lift_z], stage="lift")
 
-    def execute(self, s, action, remaining=None, *, requested_label=None):
+    def execute(self, s, action, remaining=None, *, requested_label=None, part=None):
         """Yield bounded 7D OSC controls for one skill, consuming only fresh public sensors.
 
         Pass a positive remaining control horizon when known. A rejected action
@@ -950,6 +973,7 @@ class Arm:
         self._avoid_path, self._hidden_path = self._hidden_path, None
         self._last_label = None
         self._requested_label = requested_label
+        self._part = part
         self._track = None
         self._descent_origin = None
         self._follow = None
@@ -966,6 +990,12 @@ class Arm:
             raise ValueError("press requires a fresh complete wrist sample")
         self._stage(s, "guard", s["pos"])
         try:
+            if part is not None and (
+                s.get("depth_m") is None or action["skill"] != "grasp"
+                or action["args"].get("lift") != 0
+            ):
+                self._report["relief_unconfirmed"] = True
+                raise _Stop("blocked")
             yield from self._plan(s, action["skill"], action["args"])
         except GeneratorExit:
             if action["skill"] == "press":

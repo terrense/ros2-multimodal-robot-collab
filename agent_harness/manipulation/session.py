@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from agent_harness.agent.budgets import TURNS
-from agent_harness.manipulation import action_review, episode, focus, grounding, rgb
+from agent_harness.manipulation import action_review, episode, focus, grounding, part_skill, rgb
 from agent_harness.manipulation.arm import Arm
 from agent_harness.manipulation.depth import ExcludedContact
 from agent_harness.manipulation.semantic import Semantic
@@ -147,12 +147,13 @@ class Session:
             remaining=self.remaining,
             opening_mm=round(float(s["opening"]) * 1000),
         )
+        planes = part_skill.scan(s, data) if data["depth_available"] else []
         if isinstance(self.model, LocalModel) and self.model.structured_tools:
             from .scene_geometry import PointReader
 
             self.model.point_reader = None
             if data["depth_available"]:
-                self.model.point_reader = PointReader(s, self.seq, tick)
+                self.model.point_reader = PointReader(s, self.seq, tick, planes=planes)
                 data["landmarks"] = self.surfaces.landmarks(s["images"][0])
         if self.sim_press:
             data["sim_press"] = True
@@ -273,6 +274,9 @@ class Session:
         if action is None:
             raise RuntimeError("RUA terminated without an action")
         region = self.model.contact_region(self.seq, action) if isinstance(self.model, LocalModel) else None
+        part = part_skill.binding(data, action)
+        if part is not None:
+            self.log("part_pinch", control_tick=data["control_tick"], geometry=part)
         self.observer.remember(s, data, action, refined_region=region)
         self.focus.remember(action, data)
         self.log("dispatch", action=action)
@@ -280,7 +284,8 @@ class Session:
         self.seq += 1
         self.low = mm(s)
         label = requested_digit(self.instruction, self.observer.phrases.get("subject"))
-        return self.arm.execute(s, action, remaining=self.remaining, requested_label=label)
+        options = {"part": part} if part is not None else {}
+        return self.arm.execute(s, action, remaining=self.remaining, requested_label=label, **options)
 
     def step(self, s):
         if self.failed:

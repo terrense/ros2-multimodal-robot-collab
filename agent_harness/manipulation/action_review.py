@@ -141,8 +141,13 @@ def priority(item):
 
 def evidence(data):
     """Build a capability report for the current observation, not for the simulator family."""
+    from .part_skill import report
+
     regions = data["regions"]
     return dict(
+        support_z_mm=[p["z0_mm"] for p in data.get("support_planes", [])],
+        parts=[report(data, r) for r in regions if r.get("raised_geometry")],
+        blocked_parts=data.get("part_rejections", []),
         depth_input=bool(data.get("depth_available")),
         measured_regions=[r["id"] for r in regions if (r.get("measurement") or {}).get("status") == "measured"],
         outside_workspace=[r["id"] for r in regions if (r.get("measurement") or {}).get("in_workspace") is False],

@@ -13,6 +13,8 @@ from . import feedback, protocol, recovery, rig
 def catalog(data):
     actions = {}
     for region in data["regions"]:
+        if region.get("raised_geometry"):
+            continue
         i = str(region["id"])
         x = dict(u=region["u"], v=region["v"], height=max(21, region["z_hint_mm"]))
         for k, p in enumerate(region.get("edge_hypotheses", [])):

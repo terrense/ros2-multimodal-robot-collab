@@ -212,10 +212,10 @@ class MovingContactTrack:
     """
 
     @classmethod
-    def start(cls, sensors, args):
+    def start(cls, sensors, args, *, part=None):
         from .depth import ContactTrack, _points
 
-        primary = ContactTrack.start(sensors, args)
+        primary = ContactTrack.start(sensors, args, part=part) if part is not None else ContactTrack.start(sensors, args)
         if primary is None:
             return None
         if primary.measured_relief:

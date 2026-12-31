@@ -232,6 +232,10 @@ def _anchors(request):
     anchors = {}
     for key, action in ordered:
         region = _id(key)
+        if key.startswith("part_"):
+            # A measured protrusion may be constrained. Never silently lift it.
+            anchors[f"pinch_{region}"] = region, action
+            continue
         if action["skill"] == "grasp":
             name = f"pick_{region}" if region is not None else "pick_previous"
         elif action["skill"] == "release":
@@ -743,6 +747,8 @@ def select(model, request, plan):
                 item["failed_similar"] = len(matched)
             pose = {k: v for k, v in a["args"].items() if k != "lift"}
             item["depth_measured"] = any(pose == r.get("depth_contact") for r in d["regions"])
+            if any(pose == r.get("raised_geometry", {}).get("depth_contact") for r in d["regions"]):
+                item.update(depth_measured=True, constrained_part=True)
             if any(pose == (r.get("measurement") or {}).get("alternative") for r in d["regions"]):
                 item["measured_alternative"] = True
         if a["skill"] == "press":

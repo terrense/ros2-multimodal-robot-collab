@@ -251,9 +251,18 @@ class ContactTrack:
     """Short-lived track of one selected cap, measured in mm per sensor tick."""
 
     @classmethod
-    def start(cls, sensors, args):
+    def start(cls, sensors, args, *, part=None):
         if sensors.get("depth_m") is None:
             return None
+        if part is not None:
+            from .raised_contacts import discover
+
+            if type(args.get("lift")) is not int or args != dict(part["depth_contact"], lift=0):
+                return None
+            matches = [v for v in discover(sensors) if v["depth_contact"] == part["depth_contact"]]
+            if len(matches) != 1 or matches[0] != part:
+                return None
+            return cls(matches[0])
         # A pinch changes what happens *after* closure, not which measured
         # patch to follow. Keep the geometry and any other fields exact.
         if "lift" in args:
@@ -270,7 +279,8 @@ class ContactTrack:
         self.top = cap["depth_top_mm"]
         self.support = cap.get("support_z_mm", 0)
         self.yaw = cap["depth_contact"]["yaw"]
-        self.measured_relief = cap.get("measured_relief", False)
+        self.part = cap if cap.get("raised_part") else None
+        self.measured_relief = self.part is not None or cap.get("measured_relief", False)
         self.length = cap.get("length_mm")
         self.height = cap["depth_contact"]["height"]
         self.samples = [(0, *cap["xyz_mm"][:2])]
@@ -309,6 +319,14 @@ class ContactTrack:
 
     def nearby(self, tick, sensors):
         t, x, y = self.samples[-1]
+        if self.part is not None:
+            from .raised_contacts import recheck
+
+            fresh = recheck(sensors, self.part)
+            if fresh is None:
+                return []
+            self.part = fresh
+            return [fresh]
         if self.measured_relief:
             return [
                 r for r in _reliefs(sensors, tracking=True)
@@ -360,11 +378,12 @@ class ContactTrack:
         if not 0 <= tick - stamp <= 2:
             return None
         recent = np.asarray(self.samples[-8:], dtype=float)
-        if not np.all(np.diff(recent[:, 0]) == 3):
+        period = 1 if self.measured_relief else 3
+        if not np.all(np.diff(recent[:, 0]) == period):
             return None
         # Reject a velocity change hidden by the fit over the entire track.
         for window in (recent[:4], recent[4:]):
-            slope = (window[-1, 1:] - window[0, 1:]) / 9
+            slope = (window[-1, 1:] - window[0, 1:]) / (3 * period)
             if np.linalg.norm(slope - velocity) > 0.4:
                 return None
         if np.linalg.norm(center - self.samples[0][1:]) > 95:

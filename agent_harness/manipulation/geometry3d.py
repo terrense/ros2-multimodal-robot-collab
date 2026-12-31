@@ -174,7 +174,12 @@ def augment(s, regions):
         raise ValueError("expected native 256-square uint8 RGB views")
     camera = _wrist(s)
     for r in regions:
-        if r.get("depth_only"):
+        if r.get("raised_geometry"):
+            # The registered part has a distinct visual anchor and closing point.
+            # It must never inherit a generic centre, rim or stereo grasp.
+            top = count = quality = 0
+            mode, candidates = "part", []
+        elif r.get("depth_only"):
             top = count = quality = 0
             mode, candidates = "center", [r["depth_contact"]]
         else:

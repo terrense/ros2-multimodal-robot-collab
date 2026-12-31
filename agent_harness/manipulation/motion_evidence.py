@@ -82,6 +82,12 @@ def _assessment(r, e):
         return "visibility_interrupted", "change_view_or_path"
     if r.get("finger_obstacle"):
         return "finger_obstacle", "inspect_swept_volume"
+    for field in ("part_at_closure", "part_at_hover"):
+        if check := r.get(field):
+            if check.get("reason") == "pad_misalignment":
+                return "pad_misalignment", "recenter_wrist"
+            if check.get("reason") != "verified":
+                return check["reason"], "inspect_swept_volume"
     if r.get("track_expired") or r.get("track_ambiguous") or r.get("relief_unconfirmed"):
         return "target_unconfirmed", "relocalize_contact"
     if r.get("label_conflict"):

@@ -66,7 +66,7 @@ def inspect(data, rid):
         ],
         "surface": {k: measured[k] for k in (
             "status", "reason", "xyz_mm", "shape", "spread_mm", "samples", "in_workspace",
-            "finger_obstacle", "corridors_observed"
+            "finger_obstacle", "corridors_observed", "support"
         ) if k in measured},
         "track": {k: track[k] for k in ("samples", "tick", "velocity_um_per_tick") if k in track},
         "measured_contact": bool(region.get("depth_contact")),
@@ -105,6 +105,12 @@ def propose(model, request, anchors, info, *, retry):
         "When evidence is insufficient, inspect with wait rather than repeating a failed path. "
         "Consider the intended effect and remaining budget. Use only tools listed now."
     )
+    if content["capabilities"]["parts"]:
+        prompt += (
+            " A raised part has a visible top and a different closing pose. "
+            "Only use a listed pinch to hold it in place. Never lift it by default. "
+            "Relative height above support is not a robot z coordinate."
+        )
     if "measure_point" in measurements:
         prompt += " measure_point checks any front-view UV from 0 to 999, even outside the listed regions."
     if content["capabilities"]["outside_workspace"] or content["capabilities"]["unassigned_motion"]:

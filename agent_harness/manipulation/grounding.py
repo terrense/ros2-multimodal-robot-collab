@@ -65,7 +65,10 @@ class Observer:
             self.receiver = self.offset = None
             a = {k: v for k, v in action["args"].items() if k != "lift"}
             for region in data["regions"]:
-                if a in region.get("grasp_hypotheses", []) or region["id"] == refined_region:
+                if (
+                    a in region.get("grasp_hypotheses", []) or region["id"] == refined_region
+                    or a == region.get("raised_geometry", {}).get("depth_contact")
+                ):
                     self.reference = (sensors, region)
                     destination = data.get("matches", {}).get("destination", {})
                     from . import contact_proposal
@@ -215,7 +218,7 @@ def _unverified_substitutes(data):
 
 
 def actions(request, *, rejected=None):
-    from . import action_review
+    from . import action_review, part_skill
 
     data = request["view"]["data"]
     result = {}
@@ -243,6 +246,13 @@ def actions(request, *, rejected=None):
             result["grasp_previous_site"] = footprint
     for r in data["regions"]:
         key = str(r["id"])
+        if r.get("raised_geometry"):
+            if memory is not None:
+                if pinch := part_skill.pinch(data, r):
+                    result["part_" + key] = pinch
+                elif rejected is not None:
+                    rejected["part_" + key] = part_skill.refusal(data, r)
+            continue
         for i, p in enumerate(r.get("grasp_hypotheses", [])[:3]):
             prefix = "rim" if r.get("grasp_mode") == "edge" else "grasp"
             label = prefix if i == 0 else f"{prefix}_alt{i}" if prefix == "rim" else f"angle{i}"
@@ -350,6 +360,16 @@ def actions(request, *, rejected=None):
                         del allowed[key]
                         if rejected is not None:
                             rejected[key] = "finger_margin"
+    if memory is not None and spatial_pick.get("status") == "candidate" and any(
+        r.get("raised_geometry") and r["id"] == spatial_pick["best_id"] for r in data["regions"]
+    ):
+        # Even when a matched part is temporarily blocked, do not swap in
+        # another object's default grasp or a lift of the whole support.
+        for key, a in list(allowed.items()):
+            if a["skill"] == "grasp" and key != "part_" + str(spatial_pick["best_id"]):
+                del allowed[key]
+                if rejected is not None:
+                    rejected[key] = "part_conflict"
     if memory is not None and spatial_pick.get("spatial"):
         target = "_" + str(spatial_pick["best_id"])
         if any(k.endswith(target) and a["skill"] == "grasp" for k, a in allowed.items()):
