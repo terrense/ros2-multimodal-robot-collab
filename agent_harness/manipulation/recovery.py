@@ -305,6 +305,8 @@ def _duration(d, action, target):
         return 12
     if skill == "move":
         return min(36, 4 + round(dist(d["xyz_mm"], target) / 10))
+    if skill == "press":
+        return feedback.lower_bound(d, action)
     # A release clearance is already included in target[2].
     travel = max(216, args["height"] + 90, target[2], d["xyz_mm"][2])
     path = dist(d["xyz_mm"][:2], target[:2]) + travel - d["xyz_mm"][2]
@@ -317,10 +319,10 @@ def _duration(d, action, target):
 def nominal_cost(data, action):
     args = action["args"]
     target = list(data["xyz_mm"])
-    if action["skill"] in ("grasp", "release"):
+    if action["skill"] in ("grasp", "release", "press"):
         target = _target(args)
         target[2] = (
-            max(21, target[2]) if action["skill"] == "grasp" else target[2] + args["clearance"]
+            max(21, target[2]) if action["skill"] != "release" else target[2] + args["clearance"]
         )
     elif action["skill"] == "move":
         target = [x + args[k] for x, k in zip(target, "xyz", strict=True)]
@@ -388,7 +390,7 @@ class _World:
         d = self.data
         skill, args = action["skill"], action["args"]
         target = list(d["xyz_mm"])
-        if skill in ("grasp", "release"):
+        if skill in ("grasp", "release", "press"):
             target = _target(args)
             if skill == "release":
                 target[2] += args["clearance"]
@@ -416,6 +418,13 @@ class _World:
             if feedback.outside(d, action):
                 return -3, "指尖旋转范围越界", details
             return 0, "原地旋转手腕，接触效果未知", details
+        if skill == "press":
+            if self.held or d["opening_mm"] < 70 or d["carried"] or feedback.outside(d, action):
+                return -3, "按压前须确认空手、开夹及退回空间", details
+            region, count = _region(d, args)
+            if count != 1 or region is None:
+                return -1, "接触区域不明确", details
+            return 1, "垂直按压后退回，接触效果待复核", details
         if skill in ("move", "grasp", "release") and not all(
             lo <= n <= hi for n, (lo, hi) in zip(target, rig.LIMITS, strict=True)
         ):

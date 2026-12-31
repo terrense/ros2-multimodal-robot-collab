@@ -2,7 +2,7 @@
 
 import json
 
-SKILLS = ("close", "grasp", "move", "open", "release", "wait", "turn")
+SKILLS = ("close", "grasp", "move", "open", "release", "wait", "turn", "press")
 PIXEL = {"u": (0, 999), "v": (0, 999), "height": (0, 260)}
 BOUNDS = {
     "close": {},
@@ -10,6 +10,7 @@ BOUNDS = {
     "wait": {"steps": (1, 20)},
     "turn": {"dyaw": (-30, 30)},
     "grasp": {**PIXEL, "yaw": (-90, 90)},
+    "press": {**PIXEL, "height": (26, 190), "yaw": (-90, 90)},
     "release": {**PIXEL, "clearance": (30, 300)},
     "move": {"x": (-350, 350), "y": (-350, 350), "z": (-300, 300)},
 }

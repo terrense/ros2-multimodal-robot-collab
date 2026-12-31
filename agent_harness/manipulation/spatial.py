@@ -21,6 +21,21 @@ def relation(instruction, subject):
     if not qualifier:
         return None
     op, text = qualifier.groups()
+    # A placement verb can take its destination directly after the object.
+    # Do not turn that goal into a condition on the object's starting pose.
+    # An explicit second goal or action still permits a source qualifier.
+    if (
+        op in {"in", "inside", "on", "on top of", "beside", "near", "next to", "between"}
+        and re.search(
+            r"\b(?:put|place|drop|set|insert|deposit|position)\s+"
+            r"(?:(?:each|all|both|one)(?:\s+of)?\s+)?(?:(?:the|an?)\s+)?"
+            r"(?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+)?$", head
+        )
+        and not re.search(
+            r"\b(?:then|onto|into|to|from|and\s+(?:place|put|move|set|drop|bring|transfer))\b", text
+        )
+    ):
+        return None
     text = re.split(
         r"[,.;]|\s+(?:and\s+)?(?:place|put|move|set|drop|bring|transfer|onto|into)\b", text
     )[0]

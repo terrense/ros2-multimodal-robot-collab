@@ -157,7 +157,7 @@ class OpeningTracker:
         }
 
 
-def _visible_tops(points, top, width, yaw, center, radius):
+def _visible_tops(points, top, width, yaw, center, radius, support=0):
     """Measure an existing horizontal patch, never propose a new contact.
 
     A raised object in the surrounding pixels can obscure the outline and
@@ -166,6 +166,8 @@ def _visible_tops(points, top, width, yaw, center, radius):
     """
     import cv2
     import numpy as np
+
+    from .depth import _support_height
 
     z = points[:, :, 2]
     kernel = np.ones((3, 3), np.uint8)
@@ -194,7 +196,8 @@ def _visible_tops(points, top, width, yaw, center, radius):
             continue
         rim = cv2.dilate(patch.astype(np.uint8), kernel, iterations=4).astype(bool) & ~patch
         border = z[roi][rim]
-        if np.mean(abs(border) <= 15) < 0.18 or np.mean(border == -1000) > 0.12:
+        plane = _support_height(z[roi], patch, rim, top)
+        if plane is None or abs(plane - support) > 4:
             continue
         yield measured, long, n, orientation, np.mean(border > top + 6) > 0.05
 
@@ -209,15 +212,19 @@ class MovingContactTrack:
     """
 
     @classmethod
-    def start(cls, sensors, args):
+    def start(cls, sensors, args, *, part=None):
         from .depth import ContactTrack, _points
 
-        primary = ContactTrack.start(sensors, args)
+        primary = ContactTrack.start(sensors, args, part=part) if part is not None else ContactTrack.start(sensors, args)
         if primary is None:
             return None
+        if primary.measured_relief:
+            # No partial-view extrapolation for a newly proposed non-flat
+            # contact. The entire measured footprint must remain supported.
+            return cls(primary, args["height"], None)
         tops = list(_visible_tops(
             _points(sensors["depth_m"]), primary.top, primary.width, primary.yaw,
-            primary.samples[0][1:], 4,
+            primary.samples[0][1:], 4, primary.support,
         ))
         return cls(primary, args["height"], tops[0] if len(tops) == 1 else None)
 
@@ -233,6 +240,21 @@ class MovingContactTrack:
     @property
     def samples(self):
         return self.primary.samples
+
+    @property
+    def measured_relief(self):
+        return self.primary.measured_relief
+
+    def confirmed(self, tick, goal):
+        """Require a second observation and a fresh fix before descending or closing."""
+        if not self.measured_relief or self.lost or self.ambiguous or self.obstructed:
+            return False
+        stamp, x, y = self.samples[-1]
+        return (
+            len(self.samples) >= 2 and stamp == tick
+            and math.dist((x, y), (1000 * goal[0], 1000 * goal[1])) <= 5
+            and abs(self.height - 1000 * goal[2]) <= 3
+        )
 
     @property
     def obstructed(self):
@@ -255,6 +277,9 @@ class MovingContactTrack:
         return self.primary.descent_reference(tick)
 
     def observe(self, tick, sensors):
+        if self.measured_relief:
+            self.primary.observe(tick, sensors)
+            return
         if self.lost or tick % 3:
             return
         after_partial = self.last_partial is not None and self.last_partial > self.last_full
@@ -297,7 +322,7 @@ class MovingContactTrack:
         track = self.primary
         points = _points(sensors["depth_m"])
         tops = list(_visible_tops(
-            points, track.top, track.width, track.yaw, (x, y), 4 + 2 * (tick - stamp)
+            points, track.top, track.width, track.yaw, (x, y), 4 + 2 * (tick - stamp), track.support
         ))
         if len(tops) > 1:
             track.lost = track.ambiguous = True

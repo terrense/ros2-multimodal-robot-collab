@@ -13,6 +13,11 @@ from . import feedback, protocol, recovery, rig
 def catalog(data):
     actions = {}
     for region in data["regions"]:
+        if (
+            region.get("raised_geometry") or region.get("contact_rejected")
+            or region.get("height_source") == "registered_contact"
+        ):
+            continue
         i = str(region["id"])
         x = dict(u=region["u"], v=region["v"], height=max(21, region["z_hint_mm"]))
         for k, p in enumerate(region.get("edge_hypotheses", [])):
@@ -45,7 +50,10 @@ def hold_state(data):
     A mid-gap after a completed pick and lift is reason to inspect before
     reopening, never positive evidence for the recovery memory.
     """
-    if recovery._held(data):
+    evidence = (data.get("load_evidence") or {}).get("status")
+    if evidence == "conflict":
+        return "uncertain"
+    if evidence == "supported" or recovery._held(data):
         return "supported"
     if feedback.narrow_stop(data):
         return "uncertain"
@@ -131,11 +139,16 @@ def stationary_move(request):
 
 def repeats_direction(request, action):
     """Catch a rescaled failed translation, including a metric tool alias."""
-    if action["skill"] != "move" or not (old := stationary_move(request)):
+    if action["skill"] != "move":
         return False
     new = [action["args"][axis] for axis in "xyz"]
-    dot = sum(x * y for x, y in zip(old, new, strict=True))
-    return dot > 0.94 * math.hypot(*old) * math.hypot(*new)
+    blocked = list((request.get("memory") or {}).get("lost_camera_directions_mm", []))
+    if old := stationary_move(request):
+        blocked.append(old)
+    return any(
+        sum(x * y for x, y in zip(old, new, strict=True)) > 0.94 * math.hypot(*old) * math.hypot(*new)
+        for old in blocked
+    )
 
 
 def suppress(action, data, failures):
@@ -169,8 +182,10 @@ def available(request):
     Applies only to a recovery-aware caller. The model still has independent
     motion, open, close and wait choices. No positive action is prescribed.
     """
+    from .target_guard import action_veto
+
     data = request["view"]["data"]
-    choices = catalog(data)
+    choices = {k: a for k, a in catalog(data).items() if not action_veto(data, a["skill"])}
     if "memory" not in request:
         return choices
     previous = request["memory"]["failures"][-2:]

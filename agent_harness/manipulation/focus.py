@@ -63,8 +63,7 @@ class TransferFocus:
 
     def remember(self, action, data):
         self.pending = (
-            self.enabled
-            and action["skill"] == "release"
+            action["skill"] == "release"
             and 5 < data["opening_mm"] < 70
             and (data.get("identity") or {}).get("status") == "supported"
             and not (data.get("execution") or {}).get("contact_only")
@@ -72,7 +71,12 @@ class TransferFocus:
 
     def update(self, data, phrases, model):
         pending, self.pending = self.pending, False
-        if not released(pending, data):
+        did_release = released(pending, data)
+        if getattr(model, "task_plan", None) is not None:
+            revised = model.review_plan(data, released=did_release)
+            if revised:
+                return revised
+        if not did_release or not self.enabled:
             return None
         subject = phrases.get("subject", "")
         if not subject or subject in self.attempts or len(self.attempts) >= 4:
@@ -98,6 +102,8 @@ class TransferFocus:
             or any(candidate in prior or prior in candidate for prior in self.attempts)
         ):
             return None
+        if getattr(model, "task_plan", None) is not None:
+            new = model.accept_focus(new)
         return new
 
 

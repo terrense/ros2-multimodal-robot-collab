@@ -4,6 +4,8 @@ The reusable policy lives here. A simulator or real robot supplies the calibrate
 public RGB pair, end-effector pose, measured finger opening, time remaining and
 public instruction. There is no task registry, plan library or scoring hook.
 
+See [sensor evidence, structured tools and planner interfaces](../../docs/SYSTEM1_HARNESS.md).
+
 * Configure the public rig once before every episode. Use a separate process for
   concurrent robots. Normalize each raw measurement once. The shared controller
   emits one bounded 7-D OSC command at a time and accepts the next reading.
@@ -217,3 +219,54 @@ long, bounded silhouette by separating luminance and chroma from the
 background. The camera projection supplies a span estimate. A recovered
 region is marked wider than the jaw. The ordinary centre pickup remains
 disabled, and any edge contact needs its own evidence.
+
+### Planning from failed motion
+
+The planner can compare a new approach against a recent physical miss using
+the requested tool pose, observed endpoint, gripper opening and wrist angle.
+Region labels can change between images. The comparison uses geometry over
+the two most recent observations and discounts equivalent jaw orientations.
+It never equates a completed wrist move with a completed task.
+
+The first proposal accepts continuous parameters. After invalid arguments,
+the model must choose an unmodified current tool on retry. If a mixed turn
+and translation was rejected, the named component can still be compiled
+independently and offered in the comparison. A failed retry cannot dispatch
+either component. The comparison receives the physical action it can select.
+
+In simulated absolute pose control, a free translation preserves attitude,
+with an 18 mm bound per control step. An explicit camera recovery option
+keeps gaps unknown during occlusion. After a hold, only a high, open hand
+may retrace its last observed movement. At contact or with a possible load
+the drive targets remain unchanged. Two consistent visible samples are
+required before resuming. A retreat interrupts the original skill and
+requests a fresh plan. Failure to recover within seven controls stops the
+session. Both the controller and adapter check these commands.
+
+The design draws on the [RPent primitive interface](https://rpent.readthedocs.io/en/stable/rst_source/guides/configure_primitives.html),
+[OpenRUA execution feedback](../../docs/OPENRUA_AUDIT.md) and
+[uni-robot-agent sensor checks](../../docs/UNI_AUDIT.md). It implements
+local feedback and validation rules in RUA. It does not execute downloaded
+task recipes or a second agent.
+
+## Simulation-only vertical contact
+
+Set `RUA_SIM_PRESS=1` on a local simulated metric session to offer a
+vertical press. The default arm rejects this operation. The language
+model distinguishes downward contact from a lateral push, compares
+physical effects with inspection and other tools, and chooses the action.
+A wide object's rim grasp and surface center are separate contact sites.
+
+The surface must have a unique image association. Registered depth
+requires a measured top. Without depth, a current subject match and a
+stereo or monocular height estimate are required. The latter is a
+hypothesis. The controller checks clearance, closes at height, requires
+three stable empty readings and keeps a budget for retraction and
+reopening. A reached pose does not prove contact or task success.
+Neither simulation scores nor object IDs are inputs to these checks.
+
+After an open-hand descent stalls near the requested site, a new distant
+region matching both subject and receiver can indicate self-occlusion.
+With uncertain identity and no confirming metric evidence, this frame
+offers vertical retreat and observation before a new lateral approach.
+Fresh evidence on the next decision supersedes the temporary restriction.

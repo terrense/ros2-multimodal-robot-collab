@@ -5,6 +5,126 @@ from math import ceil, cos, dist, radians, sin
 from . import rig
 
 
+def occluded_directions(history, frame):
+    """Remember only short, local open-hand view losses after verified retraces."""
+    directions = []
+    current = frame["data"]
+    for i in range(len(history) - 1, max(-1, len(history) - 4), -1):
+        action = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        motion = after.get("execution") or {}
+        if (
+            action["skill"] != "move" or motion.get("skill") != "move"
+            or motion.get("status") != "blocked" or not motion.get("visibility_retreat")
+            or motion.get("grip_changed") is not False or after.get("opening_mm", 0) < 70
+            or after.get("xyz_mm") != motion.get("actual_mm") or not after.get("xyz_mm")
+            or dist(after["xyz_mm"], current["xyz_mm"]) > 40
+        ):
+            break
+        directions.append([action["args"][axis] for axis in "xyz"])
+    return directions
+
+
+def approach_stops(history, frame):
+    """Keep local evidence across inspection moves, without inheriting object IDs."""
+    stops = []
+    for i in range(len(history) - 1, max(-1, len(history) - 7), -1):
+        action = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        m = after.get("execution") or {}
+        if (
+            m.get("skill") != action["skill"] or action["skill"] not in {"move", "turn", "wait", "grasp"}
+            or m.get("grip_changed") is not False or m.get("track_start_tick") is not None
+            or m.get("opening_mm") != after.get("opening_mm") or after.get("opening_mm", 0) < 70
+            or m.get("actual_mm") != after.get("xyz_mm") or not m.get("actual_mm")
+            or m.get("contact_only") or (after.get("identity") or {}).get("status") == "supported"
+        ):
+            break
+        if action["skill"] != "grasp":
+            continue
+        if m.get("stage") != "transit" or m.get("status") != "blocked" or not m.get("target_mm"):
+            break
+        if dist(m["actual_mm"][:2], frame["data"]["xyz_mm"][:2]) > 130:
+            continue
+        stops.append(dict(
+            xy=m["target_mm"][:2], yaw=action["args"]["yaw"],
+            error_mm=[v - t for v, t in zip(m["actual_mm"], m["target_mm"], strict=True)],
+            cause="lost_view" if m.get("visibility_retreat") else "missed_hover",
+        ))
+    return stops
+
+
+def stale_approach(stops, action):
+    if not stops or action["skill"] != "grasp":
+        return False
+    args = action["args"]
+    xy = rig.locate_mm(args["u"], args["v"], args["height"])[:2]
+    same = [
+        stop for stop in stops if dist(xy, stop["xy"]) <= 12
+        and abs((args["yaw"] - stop["yaw"] + 90) % 180 - 90) < 15
+    ]
+    return len(same) >= 2 or any(stop["cause"] == "lost_view" for stop in same)
+
+
+def consistent_shortfall(history, frame):
+    """Two nearby stops with similar residuals suggest a shallower RGB proposal.
+
+    This is evidence for comparison only. It does not qualify as a verified
+    support surface or change any motion tolerance.
+    """
+    current = frame["data"]
+    if current.get("depth_available"):
+        return None
+    stops = []
+    for i in range(len(history) - 1, max(-1, len(history) - 7), -1):
+        a = history[i]["action"]
+        after = (frame if i + 1 == len(history) else history[i + 1]["frame"])["data"]
+        m = after.get("execution") or {}
+        if (
+            m.get("skill") != a["skill"] or m.get("grip_changed") is not False
+            or m.get("track_start_tick") is not None or m.get("contact_only")
+            or m.get("opening_mm") != after.get("opening_mm") or after.get("opening_mm", 0) < 70
+            or (after.get("identity") or {}).get("status") == "supported"
+            or after.get("depth_available") or m.get("finger_obstacle")
+            or not m.get("actual_mm") or m["actual_mm"] != after.get("xyz_mm")
+        ):
+            break
+        if a["skill"] == "wait" and m.get("status") == "reached":
+            continue
+        if a["skill"] == "move" and m.get("status") == "reached":
+            args = a["args"]
+            if args["z"] > 0 and not args["x"] and not args["y"]:
+                continue
+        end, goal = m["actual_mm"], m.get("target_mm")
+        if (
+            a["skill"] != "grasp" or m.get("stage") != "descend"
+            or m.get("status") != "blocked" or not goal
+            or m.get("orientation_error_mrad") is None or not 0 <= m["orientation_error_mrad"] <= 60
+            or dist(end[:2], goal[:2]) > 12 or not 10 <= end[2] - goal[2] <= 18
+        ):
+            break
+        stops.append((goal, end, [x - y for x, y in zip(end, goal, strict=True)]))
+        if len(stops) == 2:
+            target, actual, residual = stops[0]
+            if (
+                dist(target[:2], goal[:2]) <= 12 and dist(actual[:2], end[:2]) <= 12
+                and abs(actual[2] - end[2]) <= 3 and dist(residual, stops[1][2]) <= 4
+            ):
+                return dict(target_mm=target, stop_z_mm=max(actual[2], end[2]), residual_mm=residual)
+            break
+    return None
+
+
+def inspect_shortfall(request):
+    """An open hand overlapping a silhouette after two stalls needs another view."""
+    d = request["view"]["data"]
+    return bool(
+        (request.get("memory") or {}).get("approach_shortfall")
+        and d.get("carried") and d.get("opening_mm", 0) >= 70
+        and not d.get("depth_available")
+    )
+
+
 def repeated_descents(history, frame):
     """Find independent, aligned vertical stops in the current open-jaw run."""
     attempts = []
@@ -45,17 +165,157 @@ def repeated_descents(history, frame):
     ]
 
 
-def repeats_descent(request, action):
+def repeats_empty_site(request, action):
+    """A depth stream alone does not validate a monocular fallback pinch.
+
+    Only remember a measured empty stop near the requested site. The recent
+    failure list can span an intervening reach and inspection, unlike the
+    last-action receipt. Neither a frame-local ID nor the lift flag identifies
+    the physical contact.
+    """
+    if action["skill"] != "grasp" or "memory" not in request:
+        return False
+    frame, memory = request["view"], request["memory"]
+    data = frame["data"]
+    last = data.get("execution") or {}
+    if (
+        not data.get("depth_available") or not memory.get("failures")
+        or last.get("track_start_tick") is not None or last.get("transport_gap_lost")
+        or last.get("contact_only") or 5 < data["opening_mm"] < 70
+        or (data.get("identity") or {}).get("status") == "supported"
+    ):
+        return False
+    pose = {k: v for k, v in action["args"].items() if k != "lift"}
+    subject = data.get("matches", {}).get("subject", {})
+    for r in data["regions"]:
+        if r.get("finger_obstacle") or r.get("label_conflict"):
+            continue
+        if r.get("depth_contact") == pose:
+            return False
+        if pose in r.get("grasp_hypotheses", []) and (
+            r.get("stereo_confidence", 0) >= 45
+            or (subject.get("status") == "candidate" and subject.get("best_id") == r["id"])
+        ):
+            return False
+    xyz = rig.locate_mm(pose["u"], pose["v"], pose["height"])
+    reset = max(memory.get("accepted", []), default=-1)
+    for item in memory.get("evidence", [])[-2:]:
+        if (
+            item.get("hold_supported") or 5 < item.get("opening_mm", 0) < 70
+            or item.get("action", {}).get("skill") == "release"
+        ):
+            reset = max(reset, item["seq"])
+    for item in reversed(memory["failures"][-4:]):
+        seq = item.get("seq")
+        stroke = item.get("stroke") or {}
+        low = stroke.get("low_xyz_mm")
+        if (
+            seq is None or not reset < seq < frame["seq"] or frame["seq"] - seq > 4
+            or item.get("suspect") != "empty_closure" or item["action"]["skill"] != "grasp"
+            or not 0 <= item.get("opening_mm", -1) <= 5 or item.get("hold_supported")
+            or not low or abs(stroke.get("lift_mm", 100)) > 6
+        ):
+            continue
+        old = item["action"]["args"]
+        aimed = rig.locate_mm(old["u"], old["v"], old["height"])
+        if (
+            dist(low[:2], aimed[:2]) <= 8 and abs(low[2] - aimed[2]) <= 7
+            and dist(xyz[:2], low[:2]) <= 15 and abs(xyz[2] - low[2]) <= 10
+            and abs((pose["yaw"] - old["yaw"] + 90) % 180 - 90) < 15
+        ):
+            return True
+    return False
+
+
+def descent_refusal(request, action):
+    if repeats_empty_site(request, action):
+        return "unverified_empty_site"
     stops = request.get("memory", {}).get("vertical_stops")
     if not stops or action["skill"] != "grasp":
-        return False
+        return None
     args = action["args"]
     xyz = rig.locate_mm(args["u"], args["v"], args["height"])
-    return any(
+    if any(
         dist(xyz[:2], stop["stop_mm"][:2]) <= 12
         and stop["stop_mm"][2] - xyz[2] >= 15
         and abs((args["yaw"] - stop["yaw"] + 90) % 180 - 90) < 15
         for stop in stops
+    ):
+        return "repeated_descent"
+    return None
+
+
+def repeats_descent(request, action):
+    return descent_refusal(request, action) is not None
+
+
+def recent_misses(request):
+    """Short-lived RGB contact evidence for ranking, never an obstacle map.
+
+    A retreat or another unsuccessful grasp can separate two nearly identical
+    attempts. Join the last two public receipts to their measured endpoints,
+    without carrying over an image region ID or inferring what was touched.
+    """
+    frame = request["view"]
+    d = frame["data"]
+    last = d.get("execution") or {}
+    history = request.get("history", [])[-2:]
+    if (
+        not history or d.get("depth_available") or d.get("carried")
+        or (d.get("identity") or {}).get("status") in {"supported", "mismatch"}
+        or last.get("track_start_tick") is not None or last.get("transport_gap_lost")
+        or last.get("contact_only") or last.get("opening_mm") != d["opening_mm"]
+        or last.get("skill") != history[-1]["action"]["skill"]
+        or not last.get("actual_mm") or dist(last["actual_mm"], d["xyz_mm"]) > 3
+    ):
+        return []
+    evidence = request.get("memory", {}).get("evidence", [])
+    misses = []
+    for age, item in enumerate(reversed(evidence[-len(history):]), 1):
+        action = history[-age]["action"]
+        after = d if age == 1 else history[-1]["before"]
+        gap = after["opening_mm"]
+        if (
+            item.get("seq") != frame["seq"] - age or item.get("action") != action
+            or item.get("opening_mm") != gap or after.get("carried") or 5 < gap < 70
+        ):
+            break
+        if action["skill"] != "grasp":
+            if (
+                age == 1 and action["skill"] in {"move", "wait"}
+                and last.get("status") == "reached" and last.get("grip_changed") is False
+            ):
+                continue
+            break
+        status = item.get("suspect")
+        if not ((status == "blocked" and gap >= 70) or (status == "empty_closure" and gap <= 5)):
+            break
+        args = action["args"]
+        site = rig.locate_mm(args["u"], args["v"], args["height"])
+        end = after["xyz_mm"]
+        if age == 1:
+            stage = "descend" if status == "blocked" else "close"
+            if last.get("status") != status or last.get("stage") != stage:
+                break
+            site = last.get("target_mm")
+        # Older evidence has no stage. Only compare a stop near the requested
+        # contact, never a missed high hover or a lost load after a lift.
+        if site and dist(end[:2], site[:2]) <= 14 and abs(end[2] - site[2]) <= 20:
+            misses.append(dict(status=status, target_mm=site, end_mm=end, yaw=args["yaw"]))
+    return misses
+
+
+def similar_contact(misses, action):
+    """Parallel jaws repeat modulo 180 degrees. Lift happens after contact."""
+    if not misses or action["skill"] != "grasp":
+        return False
+    args = action["args"]
+    xyz = rig.locate_mm(args["u"], args["v"], args["height"])
+    return any(
+        dist(xyz[:2], m["target_mm"][:2]) <= 12
+        and abs(xyz[2] - m["target_mm"][2]) <= 10
+        and abs((args["yaw"] - m["yaw"] + 90) % 180 - 90) < 15
+        for m in misses
     )
 
 
@@ -82,10 +342,81 @@ def stalled_transit(request):
     return goal[:2]
 
 
+def lost_grasp_view(request):
+    """A confirmed retrace after a view loss is a camera constraint, not a collision."""
+    data = request["view"]["data"]
+    last = data.get("execution") or {}
+    history = request.get("history") or []
+    if (
+        not history or last.get("visibility_retreat") is not True
+        or last.get("skill") != "grasp" or last.get("stage") != "transit"
+        or last.get("status") != "blocked" or last.get("grip_changed") is not False
+        or history[-1]["action"]["skill"] != "grasp"
+        or last.get("opening_mm") != data["opening_mm"] or data["opening_mm"] < 70
+        or last.get("track_start_tick") is not None or not last.get("target_mm")
+        or last.get("actual_mm") != data["xyz_mm"]
+    ):
+        return None
+    return dict(xy=last["target_mm"][:2], yaw=history[-1]["action"]["args"]["yaw"])
+
+
+def displaced_subject(request):
+    """One fresh view after an ambiguous, failed descent with no jaw change.
+
+    A low hand may cover the subject. When both language roles switch to the
+    same distant RGB patch, first uncover the current site. Do not infer that
+    the object is static, or carry the current image ID to another frame.
+    """
+    d = request["view"]["data"]
+    receipt = d.get("execution") or {}
+    history = request.get("history", [])
+    if (
+        not history or history[-1]["action"]["skill"] != "grasp"
+        or receipt.get("skill") != "grasp" or receipt.get("stage") != "descend"
+        or receipt.get("status") != "blocked" or receipt.get("grip_changed") is not False
+        or receipt.get("track_start_tick") is not None or d.get("carried")
+        or d.get("opening_mm", 0) < 70 or receipt.get("opening_mm") != d["opening_mm"]
+        or (d.get("identity") or {}).get("status") != "uncertain"
+        or (receipt.get("actual_mm") != d.get("xyz_mm")) or not receipt.get("target_mm")
+    ):
+        return False
+    hand, target = d["xyz_mm"], receipt["target_mm"]
+    if hand[2] >= 180:
+        return False
+    if (
+        hand[2] < 90 and not d.get("depth_available")
+        and not any(r.get("grasp_hypotheses") for r in d["regions"])
+    ):
+        # A low, open hand has just stalled and obscures the work area. Even
+        # if a collision deflected it sideways, do not sweep the surface.
+        return True
+    if dist(hand[:2], target[:2]) > 10 or hand[2] - target[2] < 10:
+        return False
+    roles = d.get("matches", {})
+    subject, receiver = (roles.get(k, {}) for k in ("subject", "destination"))
+    if (
+        subject.get("status") != "candidate" or receiver.get("status") != "candidate"
+        or subject.get("best_id") != receiver.get("best_id")
+    ):
+        return False
+    return any(
+        r["id"] == subject["best_id"] and not r.get("depth_contact")
+        and r.get("stereo_confidence", 0) < 45
+        and dist(r["xyz_mm"][:2], target[:2]) > max(100, r["width_mm"])
+        for r in d["regions"]
+    )
+
+
 def repeats_stall(request, action):
     """A wrist-angle change alone does not change the horizontal approach."""
     if action["skill"] != "grasp":
         return False
+    if hidden := lost_grasp_view(request):
+        a = action["args"]
+        site = rig.locate_mm(a["u"], a["v"], a["height"])
+        # Repeating the same viewpoint also fails after switching lift on/off.
+        # Unlike a physical obstruction a new camera angle can resolve this.
+        return dist(site[:2], hidden["xy"]) <= 12 and abs(a["yaw"] - hidden["yaw"]) < 15
     goal = stalled_transit(request)
     if goal is None:
         return False
@@ -138,12 +469,20 @@ def outside(data, act):
         )
     if skill == "move":
         goal = [p + a[k] for k, p in zip("xyz", data["xyz_mm"], strict=True)]
-    elif skill in ("grasp", "release"):
-        # Both skills require a horizontal hover no lower than the
+    elif skill in ("grasp", "release", "press"):
+        # These skills require a horizontal hover no lower than the
         # measured start. Do not offer a transit the arm has to reject.
         if "xyz_mm" in data and data["xyz_mm"][2] > rig.LIMITS[2][1]:
             return True
         goal = rig.locate_mm(a["u"], a["v"], a["height"])
+        if skill == "press":
+            return not 26 <= a["height"] <= 190 or any(
+                not lo + 58 <= p <= hi - 58
+                for p, (lo, hi) in zip(goal[:2], rig.LIMITS[:2], strict=True)
+            ) or any(
+                not lo <= p <= hi
+                for p, (lo, hi) in zip(data["xyz_mm"], rig.LIMITS, strict=True)
+            )
         goal[2] = max(21, goal[2]) if skill == "grasp" else goal[2] + a["clearance"]
         if skill == "grasp" and any(
             p - rig.XY_TOL_MM < lo or p + rig.XY_TOL_MM > hi
@@ -194,6 +533,15 @@ def lower_bound(data, act):
         return 2 + ceil(max(map(abs, args.values())) / 20)
     x, y, z = rig.locate_mm(args["u"], args["v"], args["height"])
     start = data["xyz_mm"]
+    if skill == "press":
+        travel = max(216, start[2], z + 90)
+        rise = travel - start[2]
+        reach = max(abs(x - start[0]), abs(y - start[1]))
+        dz = travel - z
+        approach = (2 + ceil(rise / 20) if rise > 6 else 0) + 2 + ceil(reach / 20)
+        descent = 6 + ceil((dz - 40) / 10) + 14
+        retreat = 12 + ceil(dz / 5)
+        return approach + 13 + descent + retreat + 14
     dz = max(21, z) if skill == "grasp" else z + args["clearance"]
     travel = max(216, z + 90, dz, start[2])
 

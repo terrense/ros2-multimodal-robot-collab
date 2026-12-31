@@ -65,7 +65,10 @@ class Observer:
             self.receiver = self.offset = None
             a = {k: v for k, v in action["args"].items() if k != "lift"}
             for region in data["regions"]:
-                if a in region.get("grasp_hypotheses", []) or region["id"] == refined_region:
+                if (
+                    a in region.get("grasp_hypotheses", []) or region["id"] == refined_region
+                    or a == region.get("raised_geometry", {}).get("depth_contact")
+                ):
                     self.reference = (sensors, region)
                     destination = data.get("matches", {}).get("destination", {})
                     from . import contact_proposal
@@ -215,6 +218,8 @@ def _unverified_substitutes(data):
 
 
 def actions(request, *, rejected=None):
+    from . import action_review, part_skill, target_guard
+
     data = request["view"]["data"]
     result = {}
     memory = request.get("memory")
@@ -241,6 +246,16 @@ def actions(request, *, rejected=None):
             result["grasp_previous_site"] = footprint
     for r in data["regions"]:
         key = str(r["id"])
+        if r.get("contact_rejected"):
+            continue
+        if r.get("raised_geometry"):
+            if memory is not None:
+                if contact := part_skill.action_for(data, r):
+                    prefix = "press_" if contact["skill"] == "press" else "part_"
+                    result[prefix + key] = contact
+                elif rejected is not None:
+                    rejected["part_" + key] = part_skill.refusal(data, r)
+            continue
         for i, p in enumerate(r.get("grasp_hypotheses", [])[:3]):
             prefix = "rim" if r.get("grasp_mode") == "edge" else "grasp"
             label = prefix if i == 0 else f"{prefix}_alt{i}" if prefix == "rim" else f"angle{i}"
@@ -252,10 +267,17 @@ def actions(request, *, rejected=None):
     for key, action in compact.catalog(dict(data, regions=[])).items():
         result[key] = action
     allowed = {}
+    receipt = data.get("execution") or {}
+    press_conflict = (
+        receipt.get("skill") == "press" and receipt.get("status") == "open_unconfirmed"
+        and receipt.get("stage") in {"raise", "transit"} and receipt.get("grip_changed") is False
+        and 5 < data.get("opening_mm", 0) < 70
+    )
     inspect = (
         memory is not None
-        and feedback.narrow_stop(data)
-        and (data.get("carried") or data.get("identity") is not None)
+        and (press_conflict or (
+            feedback.narrow_stop(data) and (data.get("carried") or data.get("identity") is not None)
+        ))
         and data["remaining"] >= 2
     )
     if inspect:
@@ -266,6 +288,10 @@ def actions(request, *, rejected=None):
         result["observe"] = dict(skill="wait", args=dict(steps=1))
     for name, action in result.items():
         protocol.interpret(json.dumps(action))
+        if veto := target_guard.action_veto(data, action["skill"]):
+            if rejected is not None:
+                rejected[name] = veto
+            continue
         if action in allowed.values():
             continue
         if (data.get("execution") or {}).get("contact_only") and (
@@ -287,6 +313,8 @@ def actions(request, *, rejected=None):
                 why = jaw
             elif action["skill"] == "grasp" and load in {"supported", "uncertain"}:
                 why = "possible_load"
+            elif action_review.exhausted(request, action):
+                why = "repeated_unverified_contact"
             elif action["skill"] == "grasp" and action["args"] in destination:
                 why = "destination_conflict"
             elif action["skill"] == "grasp" and action["args"] in unverified:
@@ -313,8 +341,8 @@ def actions(request, *, rejected=None):
                 why = "below_controller_minimum"
             elif feedback.repeats_stall(request, action):
                 why = "stationary_transit"
-            elif feedback.repeats_descent(request, action):
-                why = "repeated_descent"
+            elif refusal := feedback.descent_refusal(request, action):
+                why = refusal
             elif compact.repeats_direction(request, action):
                 why = "stationary_move"
             elif compact.suppress(action, data, memory["failures"]):
@@ -339,6 +367,17 @@ def actions(request, *, rejected=None):
                         del allowed[key]
                         if rejected is not None:
                             rejected[key] = "finger_margin"
+    if memory is not None and spatial_pick.get("status") == "candidate" and any(
+        (r.get("raised_geometry") or r.get("contact_rejected"))
+        and r["id"] == spatial_pick["best_id"] for r in data["regions"]
+    ):
+        # Even when a matched part is temporarily blocked, do not swap in
+        # another object's default grasp or a lift of the whole support.
+        for key, a in list(allowed.items()):
+            if a["skill"] == "grasp" and key != "part_" + str(spatial_pick["best_id"]):
+                del allowed[key]
+                if rejected is not None:
+                    rejected[key] = "part_conflict"
     if memory is not None and spatial_pick.get("spatial"):
         target = "_" + str(spatial_pick["best_id"])
         if any(k.endswith(target) and a["skill"] == "grasp" for k, a in allowed.items()):
@@ -416,6 +455,24 @@ def actions(request, *, rejected=None):
                             "shrinking_load_gap" if fragile else
                             "repeated_loaded_move" if carrying else "repeated_open_probe"
                         )
+    if memory is not None and feedback.displaced_subject(request):
+        for name, action in list(allowed.items()):
+            if action["skill"] != "wait" and name != "move_z+":
+                del allowed[name]
+                if rejected is not None:
+                    rejected[name] = "inspect_displaced_subject"
+    if feedback.inspect_shortfall(request):
+        for name, action in list(allowed.items()):
+            args = action["args"]
+            if action["skill"] == "wait" or (
+                action["skill"] == "move" and args["z"] >= 0
+                and math.hypot(*args.values()) <= 60
+                and (data["xyz_mm"][2] >= 180 or (not args["x"] and not args["y"]))
+            ):
+                continue
+            del allowed[name]
+            if rejected is not None:
+                rejected[name] = "inspect_open_hand_overlap"
     if len(allowed) < 2 and data["remaining"] >= 2:
         allowed["observe"] = dict(skill="wait", args=dict(steps=1))
     if len(allowed) < 2:
@@ -446,10 +503,19 @@ def recovery_hint(request):
         return None
     if request["memory"].get("observed_open_start"):
         return "Two full-open samples above the workspace. Only vertical entry can reach a hover."
+    if feedback.inspect_shortfall(request):
+        return "A visible overlap conflicts with an open hand. Raise to clearance, then change viewpoint."
+    if feedback.displaced_subject(request):
+        return "The hand may cover the target. Raise vertically to reacquire it before changing sites."
     if direction := compact.stationary_move(request):
         return f"No progress along {direction} mm. Change direction before retrying."
     if request["memory"].get("vertical_stops"):
         return "Repeated vertical stops. Try a distinct contact, wrist angle or viewpoint."
+    if d.get("depth_available") and any(
+        feedback.repeats_empty_site(request, dict(skill="grasp", args=pose))
+        for r in d["regions"] for pose in r.get("grasp_hypotheses", [])
+    ):
+        return "An unmeasured pinch closed empty here. Change the contact or inspect again."
     if receipt.get("skill") == "grasp" and receipt.get("status") in {"blocked", "timeout"}:
         return "A reach failed. Compare a different approach with a change of view."
     history = request["history"][-2:]
@@ -556,6 +622,8 @@ def pick_contrast(data, names, branches):
 
 
 def prepare(stage, request, *, refined=None):
+    if refined is not None and request["view"]["data"].get("depth_available"):
+        raise ValueError("unregistered refinement in a depth frame")
     choices, evidence = menu(request)
     data = request["view"]["data"]
     context = dict(
@@ -677,6 +745,8 @@ def prepare(stage, request, *, refined=None):
 
 
 def expand(stage, request, reply, *, refined=None):
+    if refined is not None and request["view"]["data"].get("depth_available"):
+        raise ValueError("unregistered refinement in a depth frame")
     obj = protocol.parse(reply)
     vocabulary = actions(request)
     if stage == "selection" and refined is not None and refined in request.get("proposed", []):
